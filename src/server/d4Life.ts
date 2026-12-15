@@ -1,11 +1,14 @@
 // D4 lead lifecycle (chunk 6a): asking for closing and taking it back, removal, withdrawal, cancellation and archiving
 // (PRD §5.1, R-CLS-00/01, R-INV-03, R-WDR-01..05, R-PAY-03). The rules are in `lib/dealLife.ts`; this file reads the facts,
 // writes the move and its effects in one transaction, and queues the mails in that same transaction.
+import type { Adapters } from '../adapters/index.ts'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
+import { CLOSING_DECISIONS, decisionEffect, decisionRefusalAt, decisionTime, needsDecision } from '../lib/closing.ts'
 import {
   actionCell,
+  WITHDRAW_AFTER_FINAL,
   cancelRequestRefusal,
   closingGaps,
   decideLife,
@@ -24,10 +27,11 @@ import { textSha256 } from '../lib/regimePack.ts'
 import { kycPassed } from '../lib/entity.ts'
 import { proposalRefusal } from '../lib/money.ts'
 import { activeHold, canAdministerDeal } from '../lib/gate.ts'
+import { controllerGaps } from '../lib/controllers.ts'
 import { invitationAfterEnd } from '../lib/participation.ts'
 import { appendAudit } from '../store/audit.ts'
 import type { Keyring } from '../store/crypto.ts'
-import { tx, type Db, type Tx } from '../store/db.ts'
+import { setBeforeCommit, tx, type Db, type Tx } from '../store/db.ts'
 import { sessionStillLive, type SessionUser } from './auth.ts'
 import { partiesOf } from './d2.ts'
 import {
@@ -35,9 +39,11 @@ import {
   dealById,
   dealGateFacts,
   lockInstanceShare,
+  finalConfirmed,
   linkFee,
   logParticipation,
   packOf,
+  payoutExceptionOpen,
   policyNow,
   REAL_SINCE,
   voidInstruction,
@@ -52,12 +58,25 @@ import { dealLeadMetrics, ensureTodo, hasStake, loadMoney, noteReason, tellRevie
 import type { MailQueue } from './outbox.ts'
 import { pendingReconfirmation, reconfirmClock } from './reconfirm.ts'
 import { Refused } from './requests.ts'
+import { controllerFacts } from './d5Controllers.ts'
+import { closingRecheck, gotenLines, registerHandoff } from './d5Handoff.ts'
+import { registerDocuments } from './d5Documents.ts'
+import { registerAfterClose } from './d5AfterClose.ts'
+import { registerPayout } from './d5Payout.ts'
+import { hasOpenSheet, registerRelease, voidSheet } from './d5Release.ts'
+import { endTaskList, registerTasks, startTaskList } from './d5Tasks.ts'
+import { clearDecisions, closingPeople, decisionView, enteringFacts, recordDecision, type ClosingPerson, type Entering, type Qualified } from './d5Closing.ts'
 
 export interface D4LifeDeps {
   db: Db
   k: Keyring
   mail: MailQueue
   now?: () => Date
+  /** R-CLS-01.2: each person's eligibility on the deal's pack, as the investor's own gates read it. */
+  qualified: Qualified
+  /** R-CLS-05.1: where the tax documents are stored and scanned. */
+  adapters: () => Promise<Adapters>
+  uploadDeadlineMs?: number
 }
 
 const Uuid = z.uuid()
@@ -95,7 +114,12 @@ export async function endParticipation(
   actor: string,
   detail: Record<string, unknown>,
 ) {
-  await c.query('UPDATE participation SET outcome = $2, ended_at = clock_timestamp(), updated_at = clock_timestamp() WHERE id = $1', [p.id, outcome])
+  // R-CLS-04 (Codex r1 #17): an exclusion by a confirmation's Goten result names that confirmation on the row, in the same update
+  const snapshot = outcome === 'excluded_at_close' && typeof detail.snapshot === 'string' ? detail.snapshot : null
+  await c.query(
+    'UPDATE participation SET outcome = $2, ended_at = clock_timestamp(), excluded_snapshot_id = $3, updated_at = clock_timestamp() WHERE id = $1',
+    [p.id, outcome, snapshot],
+  )
   const others = await c.query("SELECT 1 FROM participation WHERE invitation_id = $1 AND outcome = 'active'", [p.invitation_id])
   if (invitationAfterEnd(outcome, others.rowCount! > 0) === 'revoke')
     await c.query("UPDATE deal_invitation SET state = 'revoked', ended_at = clock_timestamp() WHERE id = $1 AND state = 'active'", [p.invitation_id])
@@ -111,7 +135,7 @@ export async function endParticipation(
 }
 
 
-/** R-CLS-01 as asked for: committed T of active participations. UBO checks arrive with D5 (decision R22). */
+/** R-CLS-01 as asked for: committed T of active participations, and the company's controllers (decision R22). */
 export async function closingFacts(c: Q, deal: D3Deal, day: string): Promise<ClosingFacts> {
   const investee = (
     await c.query<{ ok: boolean }>(
@@ -142,8 +166,8 @@ export async function closingFacts(c: Q, deal: D3Deal, day: string): Promise<Clo
   const min = snap?.snapshot.terms?.min_raise_minor
   return {
     investeeVerified: investee?.ok === true,
-    // decision R22: the company's controllers are checked from D5, where entering `closing` must check them
-    investeeUboKycPassed: true,
+    // decision R22, tech design §8.3: the people who control the company, listed, confirmed and each checked
+    investeeUboKycPassed: controllerGaps(await controllerFacts(c, deal.id, day)).length === 0,
     leadKycPassed: leadKyc,
     reconfirmPending: Number(
       (await c.query<{ n: string }>("SELECT count(*)::text AS n FROM reconfirmation WHERE deal_id = $1 AND state = 'pending'", [deal.id])).rows[0]!.n,
@@ -177,22 +201,45 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
     })
   }
 
-  /** A reviewer with no stake in the deal (R-REV-04), the deal row held. */
-  function reviewTx<T>(who: SessionUser, dealId: string, fn: (c: Tx, deal: D3Deal) => Promise<T>): Promise<T> {
-    return staffMoneyTx(d.db, who, async (c) => {
-      const deal = await dealById(c, dealId, true)
-      if (!deal) throw new Refused(NOT_FOUND)
-      if (await hasStake(c, who, deal.id)) throw new Refused(STAKE)
-      return fn(c, deal)
+  /** A read for the lead, co-leads and the deal's assigned members (R-SYN-06, §5.5); the deal row is not held. Codex r1 #15. */
+  function readTx<T>(who: SessionUser, id: string, fn: (c: Tx, deal: D3Deal) => Promise<T>): Promise<T> {
+    return tx(d.db, async (c) => {
+      const row = (
+        await c.query<{ id: string; lead_user: string; syndicate_id: string | null; draft: never }>(
+          'SELECT id, lead_user, syndicate_id, draft FROM deal WHERE id = $1 AND deleted_at IS NULL',
+          [id],
+        )
+      ).rows[0]
+      if (!(await sessionStillLive(c, who.sessionHmac, who.id))) throw new Refused('Your session has ended.')
+      if (!row || !canAdministerDeal(who, await partiesOf(c, row))) throw new Refused(NOT_FOUND)
+      return fn(c, (await dealById(c, id))!)
     })
+  }
+
+  /** A reviewer with no stake in the deal (R-REV-04), the deal row held; the reviewer role checked again inside (Codex D5 r3 R9). */
+  function reviewTx<T>(who: SessionUser, dealId: string, fn: (c: Tx, deal: D3Deal) => Promise<T>): Promise<T> {
+    return staffMoneyTx(
+      d.db,
+      who,
+      async (c) => {
+        const deal = await dealById(c, dealId, true)
+        if (!deal) throw new Refused(NOT_FOUND)
+        if (await hasStake(c, who, deal.id)) throw new Refused(STAKE)
+        return fn(c, deal)
+      },
+      true,
+    )
   }
 
   const lifeState = (deal: D3Deal): LifeState | null =>
     (['live', 'closing_requested', 'closing', 'cancelled', 'archived'] as const).find((s) => s === deal.state) ?? null
 
-  async function moveDeal(c: Tx, deal: D3Deal, to: LifeState, event: LifeEvent, actor: string, reason: string | null) {
-    // §5.6: a cancelled deal has ended; people with no account it named are kept from this day
-    await c.query(`UPDATE deal SET state = $2${to === 'cancelled' ? ', ended_at = coalesce(ended_at, clock_timestamp())' : ''} WHERE id = $1`, [deal.id, to])
+  async function moveDeal(c: Tx, deal: D3Deal, to: LifeState, event: LifeEvent | 'record_payout', actor: string, reason: string | null) {
+    // §5.6: a cancelled or closed deal has ended; people with no account it named are kept from this day (what its investors
+    // hold waits for them, D5 chunk 6c). A payout recorded on a cancelled or archived deal brings it back to `closing`
+    // (R-CLS-06.1): it has not ended, so nothing is counted from then
+    const ended = to === 'cancelled' || to === 'closed' ? ', ended_at = coalesce(ended_at, clock_timestamp())' : to === 'closing' ? ', ended_at = NULL' : ''
+    await c.query(`UPDATE deal SET state = $2${ended} WHERE id = $1`, [deal.id, to])
     await c.query('INSERT INTO review_event (id, deal_id, from_state, to_state, actor, event, reason) VALUES ($1, $2, $3, $4, $5, $6, $7)', [
       randomUUID(),
       deal.id,
@@ -211,7 +258,7 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
   // ---------- closing: what is missing, asking, taking it back (R-CLS-00, R-CLS-01, R-INV-03) ----------
 
   app.get<{ Params: { id: string } }>('/api/deals/:id/closing', verified, async (req) => {
-    return leadTx(req.user!, Uuid.parse(req.params.id), async (c, deal) => {
+    return readTx(req.user!, Uuid.parse(req.params.id), async (c, deal) => {
       const f = await closingFacts(c, deal, today())
       const m = await dealLeadMetrics(c, deal.id)
       return {
@@ -229,34 +276,191 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
     })
   })
 
-  async function closingMove(c: Tx, deal: D3Deal, who: SessionUser, event: 'request_closing' | 'withdraw_closing', actor: 'lead' | 'reviewer') {
+  // only what closing paused comes back on withdrawing or returning to live; a link the lead turned off stays off (§5.1)
+  const pauseLinks = (c: Tx, deal: D3Deal) =>
+    c.query('UPDATE invite_link SET closing_paused_at = clock_timestamp() WHERE deal_id = $1 AND closing_paused_at IS NULL', [deal.id])
+
+  /** R-ALO-01, R-ALO-04: an unanswered proposal ends with the amount unchanged; nobody still waiting is let in any more. */
+  async function endProposals(c: Tx, deal: D3Deal, actor: string) {
+    const open = (
+      await c.query<{ participation_id: string }>(
+        'SELECT a.participation_id FROM amount_proposal a JOIN participation p ON p.id = a.participation_id WHERE p.deal_id = $1 AND a.decision IS NULL ORDER BY a.id',
+        [deal.id],
+      )
+    ).rows
+    for (const o of open) await endProposal(c, alloc, o.participation_id, 'closing_requested', actor)
+    await endWaitlist(c, alloc, deal.id, 'closing_requested', actor)
+  }
+
+  type ClosingEvent = 'request_closing' | 'withdraw_closing' | 'start_closing' | 'return_to_live'
+
+  /** R-CLS-01.1, R-PAY-03: one person's decision taking effect: an exclusion ends them, with a refund to-do for money held. */
+  async function applyDecision(c: Tx, deal: D3Deal, p: ClosingPerson, actor: string): Promise<boolean> {
+    const e = decisionEffect(p)
+    if (!e.exclude) return false
+    const part: Part = { id: p.id, deal_id: deal.id, user_id: p.userId, invitation_id: p.invitationId, email: p.email, outcome: p.outcome }
+    await endParticipation(alloc, c, deal, part, 'excluded_at_close', actor, { closing_decision: p.decisionId })
+    if (e.refundToDo) {
+      await ensureTodo(c, p.id, 'excluded_at_close', actor)
+      await noteReason(c, (await loadMoney(c, p.id))!, actor)
+    }
+    return true
+  }
+
+  async function closingMove(
+    c: Tx,
+    deal: D3Deal,
+    who: SessionUser,
+    event: ClosingEvent,
+    actor: 'lead' | 'reviewer',
+    reason: string | null = null,
+    moneyNotSent: string | null = null,
+  ) {
     const from = lifeState(deal)
     if (!from) throw new Refused('That cannot be done to a deal in this state.')
     const facts: LifeFacts = { actor, userId: who.id, reviewerConflicted: false }
+    let entering: Entering | null = null
     if (event === 'request_closing') facts.closing = await closingFacts(c, deal, today())
+    // R-CLS-01 again, on allocated T after the decisions (tech design §8.2), and every decision made (R-CLS-01.1)
+    if (event === 'start_closing') {
+      entering = await enteringFacts(c, deal, today(), d.qualified, await closingFacts(c, deal, today()), true)
+      facts.closing = entering.closing
+      facts.closingDecisionsOpen = entering.open
+    }
+    if (event === 'return_to_live') {
+      facts.reason = reason ?? undefined
+      // R-CLS-06.1: not during a payout exception; R-CLS-06: an open release sheet needs the word that no money went out
+      facts.payoutException = await payoutExceptionOpen(c, deal.id)
+      facts.openReleaseOrder = await hasOpenSheet(c, deal.id)
+      facts.moneyNotSentNote = moneyNotSent ?? undefined
+    }
     const decision = decideLife(from, event, facts)
     if (!decision.ok) throw new Refused(decision.reason)
-    await moveDeal(c, deal, decision.to, event, who.id, null)
-    if (decision.effects.includes('pause_links_for_closing'))
-      await c.query('UPDATE invite_link SET closing_paused_at = clock_timestamp() WHERE deal_id = $1 AND closing_paused_at IS NULL', [deal.id])
-    // only what closing paused comes back; a link the lead turned off stays off (§5.1)
-    // R-ALO-01, R-ALO-04: an unanswered proposal ends with the amount unchanged; nobody still waiting is let in any more
-    if (decision.effects.includes('end_amount_proposals')) {
-      const open = (
-        await c.query<{ participation_id: string }>(
-          'SELECT a.participation_id FROM amount_proposal a JOIN participation p ON p.id = a.participation_id WHERE p.deal_id = $1 AND a.decision IS NULL ORDER BY a.id',
-          [deal.id],
-        )
-      ).rows
-      for (const o of open) await endProposal(c, alloc, o.participation_id, 'closing_requested', who.id)
-      await endWaitlist(c, alloc, deal.id, 'closing_requested', who.id)
-    }
+    await moveDeal(c, deal, decision.to, event, who.id, reason)
+    if (decision.effects.includes('void_release_order')) await voidSheet(c, d, deal.id, 'returned_to_live', who.id, { note: moneyNotSent!, by: who.id })
+    if (decision.effects.includes('pause_links_for_closing')) await pauseLinks(c, deal)
+    if (decision.effects.includes('end_amount_proposals')) await endProposals(c, deal, who.id)
     if (decision.effects.includes('resume_links_paused_for_closing'))
       await c.query('UPDATE invite_link SET closing_paused_at = NULL WHERE deal_id = $1 AND closing_paused_at IS NOT NULL', [deal.id])
+    if (decision.effects.includes('clear_closing_decisions')) await clearDecisions(c, d.k, deal.id, who.id)
+    // R-CLS-01.1, R-PAY-03: excluded and refunded in the move's transaction; the urgent "do not pay" mail voids the instruction
+    let excluded = 0
+    if (decision.effects.includes('apply_closing_decisions')) for (const p of entering!.people) if (await applyDecision(c, deal, p, who.id)) excluded++
+    // R-CLS-02: the task list starts at stage 1 in the move's transaction, and ends when the deal leaves `closing` backwards
+    const stage = decision.effects.includes('start_task_list') ? await startTaskList(c, d.k, deal, who.id, alloc.now()) : ''
+    if (decision.effects.includes('end_task_list')) await endTaskList(c, d.k, deal.id, 'returned_to_live', who.id)
     if (event === 'request_closing')
       await tellReviewers(c, d.mail, 'A deal asks for closing', 'A lead has asked for a deal to close. It is waiting in the review list.')
-    return { state: decision.to }
+    if (event === 'start_closing')
+      await tellLeads(c, deal, 'Your deal is closing', `A reviewer has started closing your deal.${excluded ? ` ${excluded} investor(s) were excluded as you decided.` : ''}\n\n${stage}`)
+    if (event === 'return_to_live') await tellLeads(c, deal, 'Your deal is open again', `A reviewer sent your deal back from closing. Their reason: ${reason}`)
+    return { state: decision.to, ...(event === 'start_closing' ? { excluded } : {}) }
   }
+
+  // ---------- closing decisions (R-CLS-01.1, R-CLS-01.2) and entering `closing` ----------
+
+  async function decisionsView(c: Q, deal: D3Deal) {
+    if (deal.state !== 'closing_requested' && deal.state !== 'closing') throw new Refused('Closing decisions are made once closing has been asked for.')
+    const e = await enteringFacts(c, deal, today(), d.qualified, await closingFacts(c, deal, today()))
+    const when = decisionTime(deal.state, await payoutExceptionOpen(c, deal.id))
+    // Goten's result exists only in `closing`, after an export and an import
+    const lines = deal.state === 'closing' ? await gotenLines(c, { today, qualified: d.qualified }, deal) : null
+    return {
+      state: deal.state,
+      people: e.people.filter((p) => needsDecision(p) || p.decision !== null).map((p) => decisionView(p, when, e.minimum, lines?.get(p.id) ?? null)),
+      open: e.open,
+      // R-CLS-01 as entering `closing` reads it: allocated T after the decisions
+      allocated_raise_minor: String(e.closing.raisedMinor),
+      min_raise_minor: e.closing.minRaiseMinor === null ? null : String(e.closing.minRaiseMinor),
+      gaps: closingGaps(e.closing),
+    }
+  }
+
+  app.get<{ Params: { id: string } }>('/api/deals/:id/closing-decisions', verified, async (req) =>
+    readTx(req.user!, Uuid.parse(req.params.id), (c, deal) => decisionsView(c, deal)),
+  )
+  app.get<{ Params: { id: string } }>('/api/review/deals/:id/closing-decisions', reviewer, async (req) =>
+    reviewTx(req.user!, Uuid.parse(req.params.id), (c, deal) => decisionsView(c, deal)),
+  )
+
+  app.post<{ Params: { id: string; pid: string } }>('/api/deals/:id/closing-decisions/:pid', verified, async (req) => {
+    const b = z.strictObject({ decision: z.enum(CLOSING_DECISIONS) }).parse(req.body)
+    const pid = Uuid.parse(req.params.pid)
+    const r = await leadTx(req.user!, Uuid.parse(req.params.id), async (c, deal) => {
+      // only someone still in this deal is found; another deal's participation never is
+      const p = (await closingPeople(c, deal, today(), d.qualified, true)).find((x) => x.id === pid)
+      if (!p) throw new Refused(NOT_FOUND)
+      // R-CLS-06.1: a payout recorded before everyone was decided lets the lead decide in `closing`, taking effect at once
+      const when = decisionTime(deal.state, await payoutExceptionOpen(c, deal.id))
+      if (!when) throw new Refused('Closing decisions are made while closing is asked for, or while a payout is being sorted out.')
+      const why = decisionRefusalAt(p, b.decision, when)
+      if (why) throw new Refused(why)
+      const decisionId = await recordDecision(c, d.k, p, deal.id, b.decision, req.user!.id)
+      let excluded = false
+      if (when === 'at_once') excluded = await applyDecision(c, deal, { ...p, decision: b.decision, decisionId }, req.user!.id)
+      return { decision: b.decision, ...(when === 'at_once' ? { excluded } : {}) }
+    })
+    await d.mail.flush()
+    return r
+  })
+
+  registerTasks(app, { k: d.k, mail: d.mail, now: alloc.now, leadTx, readTx, reviewTx })
+  // R-CLS-04: every transaction on this pool checks the confirmations whose inputs it touched before it commits
+  setBeforeCommit(d.db, closingRecheck({ k: d.k, mail: d.mail, now: alloc.now, today, qualified: d.qualified }))
+  registerHandoff(app, {
+    k: d.k,
+    mail: d.mail,
+    now: alloc.now,
+    today,
+    qualified: d.qualified,
+    endPart: (c, deal, p, outcome, actor, detail) => endParticipation(alloc, c, deal, p, outcome, actor, detail),
+    closingFacts,
+    leadTx,
+    readTx,
+    reviewTx,
+  })
+
+  registerRelease(app, { k: d.k, mail: d.mail, db: d.db, today, qualified: d.qualified, closingFacts, reviewTx })
+  // R-CLS-05, R-CLS-05.1: certificates and tax documents once the company is paid
+  registerDocuments(app, { db: d.db, k: d.k, mail: d.mail, adapters: d.adapters, today, uploadDeadlineMs: d.uploadDeadlineMs, reviewTx })
+  // R-CLS-02 stage ⑤, R-ADM-13: closing, the lead's view after it, the company's signed agreement
+  registerAfterClose(app, { db: d.db, k: d.k, mail: d.mail, adapters: d.adapters, now: alloc.now, uploadDeadlineMs: d.uploadDeadlineMs, leadTx, readTx, reviewTx, moveDeal })
+  // R-CLS-06.1: a payout recorded on a live deal takes it to `closing` as asking for closing would
+  registerPayout(app, {
+    k: d.k,
+    mail: d.mail,
+    db: d.db,
+    today,
+    now: alloc.now,
+    qualified: d.qualified,
+    closingFacts,
+    reviewTx,
+    moveDeal,
+    pauseForClosing: async (c, deal, actor) => {
+      await pauseLinks(c, deal)
+      await endProposals(c, deal, actor)
+    },
+    applyDecisions: async (c, deal, actor) => {
+      let excluded = 0
+      for (const p of await closingPeople(c, deal, today(), d.qualified, true)) if (await applyDecision(c, deal, p, actor)) excluded++
+      return excluded
+    },
+  })
+
+  app.post<{ Params: { id: string } }>('/api/review/deals/:id/start-closing', reviewer, async (req) => {
+    z.strictObject({}).parse(req.body ?? {})
+    const r = await reviewTx(req.user!, Uuid.parse(req.params.id), (c, deal) => closingMove(c, deal, req.user!, 'start_closing', 'reviewer'))
+    await d.mail.flush()
+    return r
+  })
+  app.post<{ Params: { id: string } }>('/api/review/deals/:id/return-to-live', reviewer, async (req) => {
+    const b = z.strictObject({ reason: Note, money_not_sent: Note.optional() }).parse(req.body)
+    const r = await reviewTx(req.user!, Uuid.parse(req.params.id), (c, deal) =>
+      closingMove(c, deal, req.user!, 'return_to_live', 'reviewer', b.reason, b.money_not_sent ?? null),
+    )
+    await d.mail.flush()
+    return r
+  })
 
   app.post<{ Params: { id: string } }>('/api/deals/:id/request-closing', verified, async (req) => {
     // R-CLS-00: the lead has seen the confirmation page
@@ -289,11 +493,15 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
   const moneyArrived = async (c: Q, pid: string) => (await c.query(`SELECT 1 WHERE ${MONEY_ARRIVED}`, [pid])).rowCount! > 0
   const transferMarked = async (c: Q, pid: string) => (await c.query('SELECT 1 FROM transfer_mark WHERE participation_id = $1', [pid])).rowCount! > 0
 
-  /** §5.1's table for removal and withdrawal; the final amounts are never confirmed before D5. */
-  function allowedNow(deal: D3Deal, action: 'remove' | 'withdraw') {
-    const cell = actionCell(action, { state: deal.state, payoutException: false })
-    if (cell !== 'yes' && cell !== 'before_final')
-      throw new Refused(action === 'remove' ? 'Nobody can be removed in this state.' : 'A withdrawal cannot be recorded in this state.')
+  /** §5.1's table for removal and withdrawal: a withdrawal in `closing` only before the final amounts are confirmed. */
+  async function allowedNow(c: Q, deal: D3Deal, action: 'remove' | 'withdraw') {
+    const confirmed = await finalConfirmed(c, deal.id)
+    const payoutException = await payoutExceptionOpen(c, deal.id)
+    const cell = actionCell(action, { state: deal.state, payoutException, finalConfirmed: confirmed })
+    if (cell === 'yes' || cell === 'before_final') return
+    if (action === 'withdraw' && confirmed && actionCell(action, { state: deal.state, payoutException }) === 'before_final')
+      throw new Refused(WITHDRAW_AFTER_FINAL)
+    throw new Refused(action === 'remove' ? 'Nobody can be removed in this state.' : 'A withdrawal cannot be recorded in this state.')
   }
 
   const endPart = (c: Tx, deal: D3Deal, p: Part, outcome: EndOutcome, actor: string, detail: Record<string, unknown>) =>
@@ -302,7 +510,7 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
   app.post<{ Params: { id: string; pid: string } }>('/api/deals/:id/participations/:pid/remove', verified, async (req) => {
     const b = z.strictObject({ money_checked: z.boolean().default(false), reason: z.string().trim().max(2000).optional() }).parse(req.body ?? {})
     const r = await leadTx(req.user!, Uuid.parse(req.params.id), async (c, deal) => {
-      allowedNow(deal, 'remove')
+      await allowedNow(c, deal, 'remove')
       const p = await lockPart(c, Uuid.parse(req.params.pid), deal.id)
       if (p.outcome !== 'active') throw new Refused('This commitment has already ended.')
       const why = removeRefusal({ moneyArrived: await moneyArrived(c, p.id), transferMarked: await transferMarked(c, p.id), moneyChecked: b.money_checked })
@@ -318,7 +526,7 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
 
   async function askWithdrawal(c: Tx, deal: D3Deal, pid: string, who: SessionUser, body: unknown) {
     const b = WithdrawalBody.parse(body)
-    allowedNow(deal, 'withdraw')
+    await allowedNow(c, deal, 'withdraw')
     const p = await lockPart(c, pid, deal.id)
     if (p.outcome !== 'active') throw new Refused('This commitment has already ended.')
     const why = withdrawalRefusal({ moneyArrived: await moneyArrived(c, p.id), consentConfirmed: b.consent_confirmed, evidence: b.evidence })
@@ -402,7 +610,7 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
         await c.query("UPDATE withdrawal_request SET decision = 'lapsed', decided_at = clock_timestamp() WHERE id = $1", [id])
         return { outcome: 'lapsed' as const }
       }
-      allowedNow(deal, 'withdraw')
+      await allowedNow(c, deal, 'withdraw')
       // the money may have gone back since it was asked (a reversal): then it is a removal, not a withdrawal
       if (!(await moneyArrived(c, p.id))) throw new Refused('No money counts for this person any more: decline this, and the lead can remove them.')
       await c.query("UPDATE withdrawal_request SET decision = 'accepted', decided_by = $2, decided_at = clock_timestamp() WHERE id = $1", [id, who.id])
@@ -486,7 +694,7 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
       .rows[0]
     if (!rc0) throw new Refused(NOT_FOUND)
     const r = await reviewTx(who, rc0.deal_id, async (c, deal) => {
-      allowedNow(deal, 'withdraw')
+      await allowedNow(c, deal, 'withdraw')
       const p = await lockPart(c, rc0.participation_id, deal.id)
       const rc = await pendingReconfirmation(c, p.id, true)
       if (p.outcome !== 'active' || !rc || rc.id !== id) throw new Refused('This reconfirmation has already ended.')
@@ -515,7 +723,7 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
   // ---------- cancellation (R-WDR-03, R-WDR-05) and archiving ----------
 
   async function askCancel(c: Tx, deal: D3Deal, who: SessionUser, as: 'lead' | 'reviewer', reason: string | undefined) {
-    const why = cancelRequestRefusal(deal.state, { actor: as, payoutException: false })
+    const why = cancelRequestRefusal(deal.state, { actor: as, payoutException: await payoutExceptionOpen(c, deal.id) })
     if (why) throw new Refused(why)
     if ((await c.query('SELECT 1 FROM cancel_request WHERE deal_id = $1 AND decision IS NULL', [deal.id])).rowCount)
       throw new Refused('A cancellation of this deal is already waiting to be confirmed.')
@@ -529,7 +737,7 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
 
   const CancelBody = z.strictObject({ reason: z.string().trim().min(1).max(2000).optional() })
   app.get<{ Params: { id: string } }>('/api/deals/:id/cancel-note', verified, async (req) =>
-    leadTx(req.user!, Uuid.parse(req.params.id), async (c) => ({ cancel_fee_note: (await policyNow(c)).cancelFeeNote })),
+    readTx(req.user!, Uuid.parse(req.params.id), async (c) => ({ cancel_fee_note: (await policyNow(c)).cancelFeeNote })),
   )
   app.post<{ Params: { id: string } }>('/api/deals/:id/cancel-request', verified, async (req) => {
     const b = CancelBody.parse(req.body ?? {})
@@ -633,6 +841,7 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
   app.post<{ Params: { id: string } }>('/api/review/cancel-requests/:id/confirm', reviewer, async (req) => {
     const who = req.user!
     const id = Uuid.parse(req.params.id)
+    const b = z.strictObject({ money_not_sent: Note.optional() }).parse(req.body ?? {})
     const r0 = await cancelRow(d.db, id)
     const r = await reviewTx(who, r0.deal_id, async (c, deal) => {
       const row = (await c.query<{ decision: string | null }>('SELECT decision FROM cancel_request WHERE id = $1 FOR UPDATE', [id])).rows[0]!
@@ -644,14 +853,17 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
         userId: who.id,
         reviewerConflicted: false,
         cancelRequest: { by: r0.asked_as, userId: r0.asked_by },
-        payoutException: false,
-        // release orders arrive with D5
-        openReleaseOrder: false,
+        payoutException: await payoutExceptionOpen(c, deal.id),
+        // R-CLS-06: an open release sheet needs the word that no money went out
+        openReleaseOrder: await hasOpenSheet(c, deal.id),
+        moneyNotSentNote: b.money_not_sent,
       })
       if (!decision.ok) throw new Refused(decision.reason)
       await c.query("UPDATE cancel_request SET decision = 'confirmed', decided_by = $2, decided_at = clock_timestamp() WHERE id = $1", [id, who.id])
       await moveDeal(c, deal, decision.to, 'cancel', who.id, null)
+      if (decision.effects.includes('void_release_order')) await voidSheet(c, d, deal.id, 'cancelled', who.id, { note: b.money_not_sent!, by: who.id })
       const ended = await applyCancel(c, deal, who.id)
+      if (decision.effects.includes('end_task_list')) await endTaskList(c, d.k, deal.id, 'cancelled', who.id)
       const note = (await policyNow(c)).cancelFeeNote
       await tellLeads(c, deal, 'Your deal has been cancelled', `The deal has been cancelled. Investors have been told.${note ? `\n\n${note}` : ''}`)
       return { state: decision.to, participations_ended: ended }
@@ -768,7 +980,7 @@ export function registerD4Life(app: FastifyInstance, d: D4LifeDeps) {
   // ---------- the waiting list, as the lead sees it (R-ALO-04) ----------
 
   app.get<{ Params: { id: string } }>('/api/deals/:id/waitlist', verified, async (req) =>
-    leadTx(req.user!, Uuid.parse(req.params.id), async (c, deal) => {
+    readTx(req.user!, Uuid.parse(req.params.id), async (c, deal) => {
       const a = await allocationOf(c, deal)
       const rows = (
         await c.query<{ id: string; name: string; desired_minor: string; state: string; created_at: Date; released_at: Date | null }>(

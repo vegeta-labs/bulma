@@ -21,6 +21,10 @@ import {
   type FeeTerms,
 } from './DealShared.tsx'
 import { Problem, useRun } from './Investor.tsx'
+import { ReviewControllers } from './Controllers.tsx'
+import { ReviewClosing } from './Closing.tsx'
+import { ReviewPayouts } from './Release.tsx'
+import { ReviewAfterClose } from './AfterClose.tsx'
 
 interface QueueRow {
   id: string
@@ -139,6 +143,8 @@ export function DealReview({ id }: { id: string }) {
   const [reason, setReason] = useState('')
   const [note, setNote] = useState('')
   const [sureReject, setSureReject] = useState(false)
+  // a payout recorded or ended can void the release sheet without changing the state: the closing card reads it again
+  const [paid, setPaid] = useState(0)
   const { error, run } = useRun()
   if (loadError && !data)
     return (
@@ -185,6 +191,24 @@ export function DealReview({ id }: { id: string }) {
         <History events={data.events} />
       </section>
       <CompanyReview id={id} data={data} reload={reload} />
+      {data.investee && <ReviewControllers dealId={id} state={data.state} />}
+      {data.investee && (
+        <ReviewClosing key={paid} dealId={id} state={data.state} currency={data.draft.terms?.currency ?? 'GBP'} onChange={() => void reload()} />
+      )}
+      {data.investee && (
+        <ReviewPayouts
+          dealId={id}
+          state={data.state}
+          currency={data.draft.terms?.currency ?? 'GBP'}
+          onChange={() => {
+            setPaid((n) => n + 1)
+            void reload()
+          }}
+        />
+      )}
+      {data.investee && (
+        <ReviewAfterClose dealId={id} state={data.state} currency={data.draft.terms?.currency ?? 'GBP'} onChange={() => void reload()} />
+      )}
       <section className="card">
         <h2>Your decision</h2>
         <Problem error={error} />

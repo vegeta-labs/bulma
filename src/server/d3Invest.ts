@@ -20,6 +20,8 @@ import {
   canSeeOwnExecutedDocs,
   canSeePaymentInstructions,
   canSign,
+  ownInvestmentRecord,
+  priceShown,
   type DealGateFacts,
   type OwnParticipationFacts,
   type PersonGateFacts,
@@ -29,6 +31,7 @@ import { allowedEmbed } from '../lib/draft.ts'
 import { sandboxPaymentInstruction, type Mode } from '../lib/instance.ts'
 import { deriveStatus, STATUS_LABEL } from '../lib/participation.ts'
 import { PDF_MAX_CHARS, renderPdf } from './pdf.ts'
+import { signedSheetPdf } from './ownDocs.ts'
 import { issueReference, normaliseReference } from '../lib/reference.ts'
 import { warningVariant } from '../lib/eligibility.ts'
 import { fillText, type RegimePack } from '../lib/regimePack.ts'
@@ -43,6 +46,7 @@ import { capacityRefusal, waitlistRefusal } from '../lib/allocation.ts'
 import { acceptProposalRefusal } from '../lib/money.ts'
 import { ensureTodo, loadMoney, noteReason } from './ledger.ts'
 import { endParticipation } from './d4Life.ts'
+import { ownSnapshotLine } from './d5Handoff.ts'
 import { pendingReconfirmation, reconfirmClock, reconfirmLapsed, termsAt } from './reconfirm.ts'
 import { changesShown } from '../lib/change.ts'
 import { onDisagree } from '../lib/deadline.ts'
@@ -53,6 +57,7 @@ import {
   dealGateFacts,
   EXECUTED,
   feeConfigOf,
+  finalFacts,
   freeze,
   heldMinor,
   linkAssignable,
@@ -145,7 +150,9 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
   function personTx<T>(who: SessionUser, fn: (c: Tx) => Promise<T>): Promise<T> {
     return tx(d.db, async (c) => {
       await lockInstanceShare(c)
-      await c.query('SELECT 1 FROM user_account WHERE id = $1 FOR UPDATE', [who.id])
+      // no key update: it still puts one person's writes in a row, and a step holding a deal that queues mail to this person
+      // (its row checked by key) does not wait behind it while this waits for that deal (Codex D5 r4 S7)
+      await c.query('SELECT 1 FROM user_account WHERE id = $1 FOR NO KEY UPDATE', [who.id])
       if (!(await sessionStillLive(c, who.sessionHmac, who.id))) throw new Refused('Your session has ended.')
       return fn(c)
     })
@@ -303,10 +310,16 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
   }
   const feeOfTerms = (t: FrozenTerms) => linkFee(t)
 
-  function keyTerms(snap: Snapshot, terms: FrozenTerms, cfg: Awaited<ReturnType<typeof feeConfigOf>>, currency: string) {
+  /** R-PAGE-02: the deal's own rule for showing the share price now (`priceShown`, the pack's option). */
+  const priceOpen = async (c: Q, deal: D3Deal) => priceShown(deal.state, (await packOf(c, deal))?.show_price_before_close === true)
+
+  function keyTerms(snap: Snapshot, terms: FrozenTerms, cfg: Awaited<ReturnType<typeof feeConfigOf>>, currency: string, price = false) {
     const t = snap.terms ?? {}
     const convertible = ['cln', 'safe', 'asa'].includes(String(t.instrument))
+    // R-PAGE-02: an equity price, once it is set, shows only when the rule says so; a placeholder never does
+    const sharePrice = price && t.instrument === 'equity' && t.price_is_placeholder !== true && typeof t.share_price_micros === 'string' ? t.share_price_micros : null
     return {
+      ...(sharePrice ? { share_price_micros: sharePrice } : {}),
       instrument: t.instrument ?? null,
       round: t.round ?? null,
       // R-PAGE-02: a convertible has no share class or price; the price stays hidden until close
@@ -377,7 +390,11 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
       if (open && (link.disabled_at || link.closing_paused_at || (link.needs_approval && !link.terms_approved_at))) return null
       const deal = await dealById(c, link.deal_id)
       if (!deal || deal.state !== 'live' || deal.from_sandbox) return null
-      await c.query('DELETE FROM pending_invite WHERE expires_at < clock_timestamp()')
+      // the app's clock, as expires_at was written with it (and the reads above): a test clock would otherwise sweep a fresh row.
+      // Codex r7 V4: one instant for the whole open; a row whose time is up at it is gone (registration needs `expires_at > now`),
+      // so a row held below is always in date
+      const at = now()
+      await c.query('DELETE FROM pending_invite WHERE expires_at <= $1', [at.toISOString()])
       // the same browser opening the same invitation again keeps the one it holds: no new row
       const held = cookie
         ? (
@@ -397,7 +414,7 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
         link.id,
         targeted?.id ?? null,
         req.user?.id ?? null,
-        new Date(now().getTime() + PENDING_INVITE_DAYS * 86_400_000).toISOString(),
+        new Date(at.getTime() + PENDING_INVITE_DAYS * 86_400_000).toISOString(),
       ])
       // R-ELG-08: what to prepare, from the deal's own pack; nothing about the deal itself
       return { browser, code: deal.public_code, prep: pack ? preparationFor(pack) : null }
@@ -583,13 +600,17 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
     const out = []
     let warning: ReturnType<typeof warningFor> | null = null
     const regimes = new Set<string>()
+    const mode = await modeOf(d.db)
     for (const r of rows) {
       const { deal, pack } = await dealAndPack(d.db, r.deal_id)
       const gate = await dealGateFacts(d.db, deal)
       const { person } = await personFacts(d.db, who.id, deal, pack)
       const parts = (await ownParticipations(d.db, deal.id, who.id)).filter((p) => p.outcome === 'active')
       const committed = parts.length > 0
-      const visible = canReceivePromotion(person, gate) || (committed && parts.length > 0 && !activeHold(gate.holds) && person.qualified)
+      // the same gates as the deal page: once the deal is past where a commitment goes on (confirmed, settled, closed) only the record shows (Codex r1 #14)
+      let continuing = false
+      for (const p of parts) if (canContinueOwnParticipation(person, await ownFacts(d.db, p, mode), gate)) continuing = true
+      const visible = canReceivePromotion(person, gate) || continuing
       const snap = visible ? await approvedSnapshot(d.db, deal) : null
       // a row naming a company is promotional: the list then leads with the warning (§5.5)
       // the warning itself decides: two packs, or two versions of one, may word it differently (Codex round 4)
@@ -598,20 +619,23 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
         regimes.add(JSON.stringify([w.regime, w.text, w.sender, w.risk_summary]))
       }
       if (visible && !warning) warning = warningFor(pack, (await d.eligibilityFacts(d.db, who.id, pack)).statement?.category)
+      // R-PAGE-05, §5.5 canSeeOwnInvestmentRecord: what the person holds still shows, with the company only (no name, no terms)
+      const record = visible ? null : ((await investmentRecords(d.db, deal, parts))[0] ?? null)
       out.push({
         deal_id: deal.id,
         deal_code: deal.public_code,
         // R-PAGE-05: a neutral row, without the company, when the gate is not passed
         name: snap?.snapshot.basics?.name ?? null,
-        company: snap?.snapshot.company?.legal_name ?? null,
+        company: record ? record.company : (snap?.snapshot.company?.legal_name ?? null),
         visible,
+        record: record !== null,
         kind: r.state === 'passed' ? 'not_investing' : committed ? 'committed' : 'invited',
-        note: visible ? null : NEUTRAL,
+        note: visible || record ? null : NEUTRAL,
       })
     }
     // deals under different packs need different warnings: then the list names no company, and each deal shows its own
-    // warning when opened (Codex round 3)
-    if (regimes.size > 1) return { warning: null, deals: out.map((x) => ({ ...x, name: null, company: null })) }
+    // warning when opened (Codex round 3); an own investment record is not promotion and keeps its company
+    if (regimes.size > 1) return { warning: null, deals: out.map((x) => ({ ...x, name: null, company: x.record ? x.company : null })) }
     return { warning, deals: out }
   })
 
@@ -622,9 +646,11 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
   app.get('/api/my/participations', verified, async (req) => {
     const who = req.user!
     const rows = (
-      await d.db.query<{ id: string; public_code: string; deal_id: string; signed: boolean; issued: boolean; notice: string | null }>(
+      await d.db.query<{ id: string; public_code: string; deal_id: string; signed: boolean; issued: boolean; notice: string | null; certificate: boolean; tax: string | null }>(
         `SELECT p.id, d.public_code, d.id AS deal_id,
                 EXISTS (SELECT 1 FROM signature_record s WHERE s.participation_id = p.id AND ${EXECUTED}) AS signed,
+                EXISTS (SELECT 1 FROM certificate x WHERE x.participation_id = p.id) AS certificate,
+                (SELECT t.status FROM tax_document t WHERE t.participation_id = p.id ORDER BY t.created_at DESC, t.id DESC LIMIT 1) AS tax,
                 (SELECT x.notice_text FROM reconfirm_exclusion x WHERE x.participation_id = p.id) AS notice,
                 EXISTS (SELECT 1 FROM issued_instruction i WHERE i.participation_id = p.id AND i.voided_at IS NULL) AS issued
            FROM participation p JOIN deal d ON d.id = p.deal_id WHERE p.user_id = $1 AND p.created_at >= ${REAL_SINCE} ORDER BY p.join_seq`,
@@ -640,6 +666,9 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
         id: r.id,
         deal_code: r.public_code,
         signed: canSeeOwnExecutedDocs(true) && r.signed,
+        // R-CLS-05, R-CLS-05.1: the documents after close, by ownership alone like the signed sheet
+        certificate: canSeeOwnExecutedDocs(true) && r.certificate,
+        tax_document: r.tax ?? 'not_yet',
         instruction: r.issued && !held,
         held,
         // §5.3: the operator's notice to someone excluded for not answering changed terms, in the pack's words
@@ -661,8 +690,12 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
       const continuing = []
       for (const p of parts) if (canContinueOwnParticipation(person, { ...(await ownFacts(c, p, mode)) }, gate)) continuing.push(p)
       const promo = canReceivePromotion(person, gate)
+      // R-CLS-04: once the final amounts are confirmed the record shows, whatever the qualification or a hold
+      const records = await investmentRecords(c, deal, parts)
       if (!promo && !continuing.length) {
-        if (activeHold(gate.holds) && parts.length) return reply.code(200).send({ held: true, deal_code: deal.public_code, message: DONT_PAY })
+        const held = activeHold(gate.holds)
+        if (records.length) return reply.code(200).send({ deal_code: deal.public_code, held, ...(held ? { message: DONT_PAY } : {}), investment_records: records })
+        if (held && parts.length) return reply.code(200).send({ held: true, deal_code: deal.public_code, message: DONT_PAY })
         return reply.code(404).send({ error: NEUTRAL })
       }
       const snap = (await approvedSnapshot(c, deal))!
@@ -682,7 +715,7 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
         name: snap.snapshot.basics?.name ?? null,
         company: { legal_name: snap.snapshot.company?.legal_name ?? null, website: snap.snapshot.company?.website ?? null },
         ...(await sharedContent(c, deal.id, snap.snapshot)),
-        key_terms: keyTerms(snap.snapshot, terms, cfg, currency),
+        key_terms: keyTerms(snap.snapshot, terms, cfg, currency, await priceOpen(c, deal)),
         commitment_effect: textOf(pack, 'commitment_effect'),
         estimate_note: 'In this version, fees and investment amounts here are estimates. Only the amount to pay is exact.',
         can_commit: promo && deal.state === 'live',
@@ -696,9 +729,44 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
             ).rows[0] ?? null)
           : null,
         participations: await Promise.all(parts.map((p) => participationView(c, p, deal, pack, snap.snapshot, mode, gate))),
+        investment_records: records,
       }
     })
   })
+
+  /** canSeeOwnInvestmentRecord for each of the person's own participations: only what `ownInvestmentRecord` returns. */
+  async function investmentRecords(c: Q, deal: D3Deal, parts: readonly ParticipationRow[]) {
+    const snap = (await approvedSnapshot(c, deal))?.snapshot
+    const out = []
+    for (const p of parts) {
+      const line = await ownSnapshotLine(c, deal.id, p.id)
+      const r = ownInvestmentRecord(
+        {
+          own: true,
+          invested: p.invested_minor === null ? null : BigInt(p.invested_minor),
+          confirmationValid: line !== null,
+          company: snap?.company?.legal_name ?? '',
+          equity: snap?.terms?.instrument === 'equity',
+          sharePriceMicros: typeof snap?.terms?.share_price_micros === 'string' ? BigInt(snap.terms.share_price_micros) : null,
+          microShares: line?.micro_shares ? BigInt(line.micro_shares) : null,
+        },
+        // R-PAGE-02: the pack's option to show the price before close, hidden unless it says so
+        { state: deal.state, priceBeforeClose: (await packOf(c, deal))?.show_price_before_close === true },
+      )
+      if (r)
+        out.push({
+          participation: p.id,
+          company: r.company,
+          // the record shows on its own when the deal page does not, so it carries its currency
+          currency: snap?.terms?.currency ?? 'GBP',
+          invested_minor: String(r.invested),
+          share_price_micros: r.sharePriceMicros === null ? null : String(r.sharePriceMicros),
+          micro_shares: r.microShares === null ? null : String(r.microShares),
+          state: r.state,
+        })
+    }
+    return out
+  }
 
   async function participationView(c: Q, p: ParticipationRow, deal: D3Deal, pack: RegimePack, snap: Snapshot, mode: Mode, gate: DealGateFacts) {
     const f = await ownFacts(c, p, mode)
@@ -721,7 +789,7 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
           transferMarked: f.transferMarked,
           held: f.held,
           due: BigInt(p.cash_due_minor),
-          invested: p.invested_minor === null ? null : BigInt(p.invested_minor),
+          ...(await finalFacts(c, p.id)),
           identityReview: f.identityReview,
         },
       },
@@ -1200,7 +1268,7 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
     const out = diffContent(before.shown, after.shown)
     const price = changesShown(
       diffContent({ terms: before.raw.terms ?? {} }, { terms: after.raw.terms ?? {} }).filter((x) => /^terms\.(share_price_micros|price_is_placeholder)$/.test(x.field)),
-      false,
+      await priceOpen(c, deal),
     )
     return [...out, ...price]
   }
@@ -1654,30 +1722,13 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
   app.get<{ Params: { id: string } }>('/api/my/participations/:id/signed', verified, async (req, reply) => {
     const who = req.user!
     const pid = Uuid.parse(req.params.id)
-    const doc = await tx(d.db, async (c) => {
+    const pdf = await tx(d.db, async (c) => {
       const p = await ownParticipation(c, pid, who.id)
       if (!canSeeOwnExecutedDocs(p.user_id === who.id)) throw new Refused(NOT_FOUND)
-      const s = (
-        await c.query<{ document: string; document_lead: string; signed_name: string; signed_at: Date }>(
-          // only an executed document, the newest of them: a deed sent and not yet signed is not one, nor does it hide one (Codex round 6)
-          `SELECT document, document_lead, signed_name, signed_at FROM signature_record WHERE participation_id = $1 AND ${EXECUTED} ORDER BY signed_at DESC LIMIT 1`,
-          [p.id],
-        )
-      ).rows[0]
-      if (!s) throw new Refused(NOT_FOUND)
-      return s
+      const out = await signedSheetPdf(c, p.id)
+      if (!out) throw new Refused(NOT_FOUND)
+      return out
     })
-    // the warning as it was shown, however many paragraphs, then the body: never guessed from blank lines
-    const body =
-      doc.document_lead && doc.document.startsWith(doc.document_lead) ? doc.document.slice(doc.document_lead.length).replace(/^\n\n/, '') : doc.document
-    const pdf = await renderPdf(
-      [
-        ...(doc.document_lead ? [{ text: doc.document_lead, bold: true, boxed: true }] : []),
-        { text: body },
-        { text: `Signed by ${doc.signed_name} on ${new Date(doc.signed_at).toISOString()}` },
-      ],
-      'Signed deal sheet',
-    )
     reply.header('Content-Type', 'application/pdf').header('Content-Disposition', 'attachment; filename="deal-sheet.pdf"')
     return reply.send(pdf)
   })
@@ -1932,8 +1983,11 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
       const { deal, pack } = await dealAndPack(c, dealId)
       return (await personFacts(c, userId, deal, pack)).person.qualified
     },
-    /** R-COM-04: what a lead's message is for this person today (the message, a sign-in notice, or nothing), and their warning. */
-    async messageFor(c: Q, userId: string, dealId: string): Promise<{ delivery: Delivery; warning: PromoWarning | null }> {
+    /** R-COM-04, R-COM-05: what this message is for this person today (the message, a sign-in notice, or nothing), and their warning; its kind decides the rule. */
+    async messageFor(c: Q, userId: string, messageId: string): Promise<{ delivery: Delivery; warning: PromoWarning | null }> {
+      const m = (await c.query<{ deal_id: string; kind: string }>('SELECT deal_id, kind FROM message WHERE id = $1', [messageId])).rows[0]
+      if (!m) return { delivery: { kind: 'excluded', reason: 'ended' }, warning: null }
+      const dealId = m.deal_id
       const deal = await dealById(c, dealId)
       const pack = deal && (await packOf(c, deal))
       if (!deal || !pack) return { delivery: { kind: 'excluded', reason: 'ended' }, warning: null }
@@ -1943,7 +1997,21 @@ export function registerD3Invest(app: FastifyInstance, d: D3Deps) {
         dealId,
         userId,
       ])
-      const delivery = deliveryFor({ reachable: !!u?.open, person, activeCommitment: !!committed.rowCount, deal: await dealGateFacts(c, deal) })
+      // R-COM-05: what this person holds in the deal, for a company update once it is closed
+      const held = (
+        await c.query<{ n: string | null }>(
+          `SELECT sum(invested_minor)::text AS n FROM participation WHERE deal_id = $1 AND user_id = $2 AND outcome = 'active' AND invested_minor > 0 AND created_at >= ${REAL_SINCE}`,
+          [dealId, userId],
+        )
+      ).rows[0]!.n
+      const delivery = deliveryFor({
+        reachable: !!u?.open,
+        person,
+        activeCommitment: !!committed.rowCount,
+        invested: held === null ? null : BigInt(held),
+        companyUpdate: m.kind === 'company_update',
+        deal: await dealGateFacts(c, deal),
+      })
       const w = warningFor(pack, eligibility.statement?.category)
       return { delivery, warning: w.text ? { text: [w.text, w.risk_summary].filter(Boolean).join('\n\n'), sender: w.sender } : null }
     },

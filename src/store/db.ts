@@ -15,19 +15,34 @@ export function pool(url: string, max = 10): Db {
   return p
 }
 
+/** Work every transaction on a pool does last, before it commits (the closing snapshot's check, D5 chunk 4b). */
+export type BeforeCommit = (c: Tx) => Promise<void>
+const beforeCommit = new WeakMap<Db, BeforeCommit>()
+export const setBeforeCommit = (db: Db, fn: BeforeCommit) => void beforeCommit.set(db, fn)
+
 /** Run fn in a transaction; retry the whole transaction on a deadlock or serialization failure. */
+/**
+ * Codex r3 m2: a money form's key is unique. The same form sent twice at once makes the second wait on the first and then
+ * fail on that key; tried again, it finds the first one's record and answers as a form sent again (or sent with other details).
+ */
+const SAME_FORM = new Set(['disbursement_submission_id_key', 'payout_return_submission_id_key', 'refund_payment_submission_id_key'])
+const tryAgain = (e: unknown) => {
+  const { code, constraint } = e as { code?: string; constraint?: string }
+  return code === '40P01' || code === '40001' || (code === '23505' && SAME_FORM.has(constraint ?? ''))
+}
+
 export async function tx<T>(db: Db, fn: (c: Tx) => Promise<T>, attempts = 5): Promise<T> {
   for (let i = 1; ; i++) {
     const c = await db.connect()
     try {
       await c.query('BEGIN ISOLATION LEVEL READ COMMITTED')
       const out = await fn(c)
+      await beforeCommit.get(db)?.(c)
       await c.query('COMMIT')
       return out
     } catch (e) {
       await c.query('ROLLBACK').catch(() => {})
-      const code = (e as { code?: string }).code
-      if (!(code === '40P01' || code === '40001') || i >= attempts) throw e
+      if (!tryAgain(e) || i >= attempts) throw e
     } finally {
       c.release()
     }

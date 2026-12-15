@@ -2,6 +2,54 @@
 
 Only what is built, tested and in the tagged version is listed. Format: [release notes template](release-notes-template.md).
 
+## v0.3.0 (2026-12-15): Close a deal: final amounts worked out with Goten, the payout to the company approved by a second person, and investment certificates
+
+A deal can now go all the way from set-up to closed. The lead decides for each investor who has not paid in full, the allocation is worked out in Goten and read back, the lead confirms the final amounts, a second person approves the release sheet before the company is paid, and each investor gets a certificate. The software still never moves money: the operator pays from its own bank and records it.
+
+Also in this version:
+- The people who own or control the company: the lead lists them, and each sends their documents through a link of their own, without an account. A reviewer checks them and confirms the list is complete.
+- The lead's closing decisions: wait for the money, go ahead with what has arrived, or exclude and refund.
+- A task list with five stages for the closing. It shows who each stage waits on, an expected date and whether it is late.
+- The company's bank account: given by the lead, checked by a reviewer outside the software.
+- The hand-off to Goten: export the allocation as a file, read Goten's result back, and the lead confirms. If the deal's figures change afterwards, the confirmation ends and the steps are done again.
+- Refunds after the final amounts as one batch, approved by a second person, with a CSV file for the bank.
+- A payout that does not match its release sheet is still recorded, and a second person sorts it out: accepts it, or records the money that came back. If the company was paid after the deal was cancelled, people can be brought back one by one.
+- After the payout: investment certificates from the operator's own wording, a place for each investor's tax document, the company's signed agreement, and one download with all of an investor's documents for the deal.
+- Once a deal is closed, the lead's company updates reach only the people who hold an investment in it.
+
+See the [Lead guide](use/lead-guide.md), the [Investor guide](use/investor-guide.md) and the [Operator guide](operator-guide.md#closing-a-deal).
+
+### Gates
+- **Asking to close now also needs the people who own or control the company** to be listed, checked and confirmed by a reviewer. This applies to deals that are already live, so start it early.
+- Closing cannot start while a decision is open or anyone is left on "wait". Who can go into the allocation is checked again when the final amounts are confirmed and when the payout is recorded.
+- A second person, not the one who prepared it, approves the release sheet and each batch of refunds. Someone other than the person who recorded a payout sorts it out.
+- A refund recorded with something to check stays on the refund list until a reviewer other than the one who recorded it marks it checked. This includes refunds recorded before the upgrade, so some can come back onto the list.
+- When an instance switches to the real mode, the closing records and files of the demo deal are hidden or deleted like its other records.
+
+### Warnings
+No change to the warnings investors see before they commit. A certificate has its own wording: the one shipped is placeholder text, and the real mode uses a wording only once an approver has approved it.
+
+### Calculations
+- Final investment amounts, fees, shares and refunds now exist. Goten works them out, and Bulma checks the file it reads back before it takes it. Until the lead confirms, the amounts on screen are still estimates.
+- The share price of an equity deal can be at most 1,000,000 a share, the highest Goten takes.
+- The amount to pay is worked out as before.
+
+### Other changes
+- Upgrading adds new tables to the database. Back up first: see [Upgrades and backups](upgrade-and-backup.md).
+- The shipped regime packs are now version 3: they also hold the days for each closing stage and whether investors see the share price before the deal closes. The legal texts are the same. An upgraded instance keeps the pack it uses, with the same days and the price hidden, until another is activated.
+- **Rows are now deleted from a lead's expected-investor list.** People on it who never answered are deleted 90 days after the deal ends. A draft, or a deal sent back for changes, counts as ended for this after 12 months without a change. This also applies to deals from before the upgrade, and the expiry job runs as soon as it starts; only a hold on the deal's records stops it. To keep the rows longer, run `docker compose stop maintenance` before the upgrade and start only the app with `docker compose up -d app`. Set the two periods under **How long things are kept**, then run `docker compose up -d`.
+- **The roster file for Goten has new columns**: each person's own fee terms, their carry and what was refunded. `refund_only` now says `withdrawn` or `closed` instead of `yes`. The roster and the closing need Goten 0.9; a script that reads the file needs changing.
+- A deal's history says in words that it was cancelled or changed; it showed a code before.
+- The static demo pack `bulma-demo-v0.3.0.tar.gz` shows the same scenario as before. It does not show a closing.
+
+Checked on the release branch on 2026-12-15, run locally:
+- Unit and real-database tests: 1,517 of 1,517 pass.
+- Browser tests: 52 of 52 pass, and 6 of 6 on the static demo pack.
+- Test-plan cases due by this version: 239 of 239 have a passing test.
+- Deliberate code breakages: 2,801 of 2,801 caught in the full run on 2026-12-14; the 198 that the release's last fixes could affect were run again, 198 of 198 caught.
+- Python oracle, written separately from the code: 50,084 of 50,084 random and boundary cases match.
+- Upgrade: a 0.2.0 database filled by that version's browser tests was started on this version; its 44 accounts stayed signed in and could open their pages, and the audit log verified.
+
 ## v0.2.0 (2026-11-27): A ready-made demo deal for the sandbox, and a static demo of it to look at without installing anything
 
 In the sandbox, an admin can add a demo deal with one click: a fictional lead with three deals and four investors at different steps, so there is something to look at straight away. The same scenario, recorded on a fixed date, is also published as a static demo pack that opens in a browser with no server.

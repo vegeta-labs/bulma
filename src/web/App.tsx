@@ -13,8 +13,10 @@ import { ChangeApproval, ChangeApprovalQueue } from './DealChange.tsx'
 import { MailApprovals, MyMail } from './Mail.tsx'
 import { MailTemplatesSection, MailWordingApprovals } from './MailWording.tsx'
 import { MyComplaints, OpsDeal, OpsHome } from './Work.tsx'
+import { CertificateTemplateSection } from './AfterClose.tsx'
 import { OpsMoney } from './Money.tsx'
 import { InvesteePage, JoinSyndicate, SyndicatePage, SyndicatesHome } from './Syndicates.tsx'
+import { ControllerPage } from './Controllers.tsx'
 
 interface User { id: string; email: string; name: string; roles: string[]; mustChangePassword: boolean; emailVerified: boolean; mfaOn: boolean }
 interface Notice { mode: 'sandbox' | 'real'; banner: string | null; version: string }
@@ -494,7 +496,7 @@ export function App() {
         </nav>
       )}
       <main>
-        {linkPage ? (path === '/investee' ? <InvesteePage token={token} /> : path === '/invite' ? <InvitePage token={token} signedIn={!!user} /> : path === '/verify-instruction' ? <VerifyInstructionPage token={token} /> : <TokenPage path={here().path} token={token} />) : (
+        {linkPage ? (path === '/investee' ? <InvesteePage token={token} /> : path === '/controller' ? <ControllerPage token={token} /> : path === '/invite' ? <InvitePage token={token} signedIn={!!user} /> : path === '/verify-instruction' ? <VerifyInstructionPage token={token} /> : <TokenPage path={here().path} token={token} />) : (
         <>
         {joining && user === null && <p className="card narrow" data-testid="join-signin">Sign in to join the syndicate. If you need to create an account first, open this link again once you have.</p>}
         {user === null && <SignIn sandbox={notice?.mode === 'sandbox'} onIn={(u) => { setUser(u); bump() }} />}
@@ -511,9 +513,9 @@ export function App() {
         {ready && !joining && (user.roles.includes('reviewer') || isAdmin) && inPath('/money') && <ReceiptsSection key={`r${path}`} dealId={inPath('/money')!} />}
         {ready && !joining && user.roles.includes('reviewer') && inPath('/review') && <ReceiptsSection key={`r${path}`} dealId={inPath('/review')!} />}
         {ready && !joining && user.roles.includes('reviewer') && inPath('/review') && <HoldsSection key={`h${path}`} dealId={inPath('/review')!} />}
-        {ready && !joining && isStaff && path === '/ops' && <OpsHome me={user.id} />}
-        {ready && !joining && isStaff && path === '/ops/money' && <OpsMoney me={user.id} />}
-        {ready && !joining && isStaff && inPath('/ops') && path !== '/ops/money' && <OpsDeal key={path} id={inPath('/ops')!} />}
+        {ready && !joining && isStaff && path === '/ops' && <OpsHome me={user.id} reviewer={user.roles.includes('reviewer')} />}
+        {ready && !joining && isStaff && path === '/ops/money' && <OpsMoney me={user.id} reviewer={user.roles.includes('reviewer')} />}
+        {ready && !joining && isStaff && inPath('/ops') && path !== '/ops/money' && <OpsDeal key={path} id={inPath('/ops')!} admin={isAdmin} reviewer={user.roles.includes('reviewer')} />}
         {ready && !joining && inPath('/invest') && <MyDealPage key={path} id={inPath('/invest')!} />}
         {ready && !joining && user.roles.includes('approver') && path === '/approvals' && <ApprovalQueue />}
         {ready && !joining && user.roles.includes('approver') && path === '/approvals' && <ChangeApprovalQueue />}
@@ -537,6 +539,7 @@ export function App() {
             <DealSettings />
             <PolicySection />
             <TemplateSection />
+            <CertificateTemplateSection />
             <MailTemplatesSection />
             <ReceivingAccountSection />
             <AuditSection version={version} />

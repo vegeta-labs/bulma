@@ -1,0 +1,18 @@
+import { writeFileSync } from 'node:fs'
+import { it, expect } from 'vitest'
+import { rosterExport } from 'BULMA_CHECKOUT/src/lib/statement.ts'
+import { importCommitments } from 'GOTEN_CHECKOUT/src/lib/csv.ts'
+it('makes the D5 roster fixture and Goten 0.9 reads it', () => {
+  const people = [
+    { participation: 'p-amelia', name: 'Amelia Hart', email: 'amelia@example.com', reference: 'NW-7K2M9Q', dueMinor: 1040000n, scheme: 'seis', outcome: 'active', fee: { kind: 'percent', bps: 400, mode: 'on_top' }, carryBps: 2000, refundedMinor: 0n },
+    { participation: 'p-ben', name: '=HYPERLINK("x")', email: 'ben@example.com', reference: 'NW-AB3CD4', dueMinor: 500000n, scheme: 'eis', outcome: 'active', fee: { kind: 'fixed', minor: 25000n, mode: 'deducted' }, carryBps: 0, refundedMinor: 0n },
+    { participation: 'p-chloe', name: "O'Neil, Chloe", email: 'chloe@example.com', reference: 'NW-QR5ST6', dueMinor: 2000000n, scheme: 'none', outcome: 'withdrawn', fee: { kind: 'none' }, carryBps: 2000, refundedMinor: 30000n },
+    { participation: 'p-eve', name: 'Eve Out', email: 'eve@example.com', reference: 'NW-EV7EV8', dueMinor: 100000n, scheme: 'none', outcome: 'removed', fee: { kind: 'none' }, carryBps: 10000, refundedMinor: 0n },
+    { participation: 'p-dan', name: 'Dan Never', email: 'dan@example.com', reference: null, dueMinor: null, scheme: 'none', outcome: 'active', fee: { kind: 'none' }, carryBps: 2000, refundedMinor: 0n },
+  ]
+  const roster = rosterExport(people as never, 'GBP', false)
+  writeFileSync(`${process.env.OUT}/roster-d5.csv`, roster.csv)
+  const c = importCommitments(roster.csv, 'GBP')
+  if (!c.ok) throw new Error(JSON.stringify(c.errors))
+  expect(c.ignoredColumns).toEqual([])
+})

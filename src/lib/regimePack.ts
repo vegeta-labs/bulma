@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { CONTENT_ITEMS } from './change.ts'
+import { DEFAULT_TASK_SETTINGS, PARTIES, STAGES, type Stage } from './closingTasks.ts'
 import { textParts } from './legalText.ts'
 
 export const STEP_KINDS = [
@@ -13,6 +14,7 @@ export type StepKind = (typeof STEP_KINDS)[number]
 
 const text = z.string().trim().min(1)
 const amount = z.string().regex(/^\d{1,18}$/)
+const stageSetting = z.strictObject({ waiting_on: z.enum(PARTIES), working_days: z.number().int().min(1).max(60) })
 const positiveAmount = z.string().regex(/^0*[1-9]\d{0,17}$/)
 
 const legalText = z.strictObject({
@@ -76,8 +78,17 @@ export const packSchema = z.strictObject({
     step_minutes: z.partialRecord(z.enum(STEP_KINDS), z.number().int().min(0).max(100000)),
     review_days: z.number().int().min(0).max(365),
   }),
+  // R-CLS-02, R-CLS-02.1: whom each closing stage waits on and for how many working days; estimates, the operator's numbers
+  closing_tasks: z
+    .strictObject({
+      stages: z.strictObject(Object.fromEntries(STAGES.map((st) => [st, stageSetting])) as Record<Stage, typeof stageSetting>),
+      bank_account_working_days: z.number().int().min(0).max(60),
+    })
+    .default(DEFAULT_TASK_SETTINGS),
   biometric_consent_text_key: z.string(),
   incentive_attestation_required: z.boolean(),
+  // R-PAGE-02: whether the share price shows before close; hidden unless the operator chooses otherwise
+  show_price_before_close: z.boolean().default(false),
   // R-CHG-02: content items this pack always reconfirms; a name the code does not know would silently do nothing, so it is refused
   must_reconfirm_extra: z.array(z.enum(CONTENT_ITEMS)).max(100),
   policy_defaults: z.strictObject({ per_link_terms: z.boolean(), generic_links: z.boolean(), bulk_promo: z.boolean() }),

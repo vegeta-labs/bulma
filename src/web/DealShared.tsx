@@ -63,6 +63,12 @@ export const STATE_WORDS: Record<string, string> = words({
   rejected: 'Not accepted',
   approved: 'Approved, waiting for the lead to confirm',
   live: 'Live',
+  closing_requested: 'Closing asked for',
+  closing: 'Closing',
+  settled: 'Company paid',
+  closed: 'Closed',
+  cancelled: 'Cancelled',
+  archived: 'Archived',
 })
 
 export const EVENT_WORDS: Record<string, string> = words({
@@ -75,6 +81,18 @@ export const EVENT_WORDS: Record<string, string> = words({
   approve: 'Approved',
   lapse: 'Not confirmed in time, so it went back to draft',
   launch: 'Went live',
+  change_applied: 'A change to the deal took effect',
+  change_self_service: 'The lead changed a date or the choice for a full deal',
+  request_closing: 'The lead asked to close',
+  withdraw_closing: 'The request to close was taken back',
+  start_closing: 'Closing started',
+  return_to_live: 'Sent back to live from closing',
+  record_payout: 'The payout to the company was recorded',
+  accept_payout_exception: 'The payout was accepted as it went',
+  payout_returned: 'Money back from the company was recorded',
+  close: 'Closed',
+  cancel: 'Cancelled',
+  archive: 'Archived',
 })
 
 export const INVESTEE_WORDS: Record<string, string> = words({

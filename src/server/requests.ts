@@ -348,12 +348,21 @@ export async function requestMfaReset(x: Ctx, who: Who, userId: string): Promise
   })
 }
 
-/** `transaction_years` (D4, MLR reg 40(4)) is left as it is when not given: a request asked for before D4 has none. */
-export interface RetentionPeriods { relationship_years: number; idle_months: number; kyc_valid_years: number; transaction_years?: number }
+/**
+ * `transaction_years` (D4, MLR reg 40(4)), `unanswered_days` and `draft_idle_months` (D5, §5.6: the lead's list) are left as
+ * they are when not given: a request asked for before them has none.
+ */
+export interface RetentionPeriods { relationship_years: number; idle_months: number; kyc_valid_years: number; transaction_years?: number; unanswered_days?: number; draft_idle_months?: number }
+const LATER_PERIODS = ['transaction_years', 'unanswered_days', 'draft_idle_months'] as const
 
 async function applyRetentionPeriods(c: Tx, k: Keyring, by: string, p: RetentionPeriods) {
-  await c.query('UPDATE retention_config SET relationship_years = $1, idle_months = $2, kyc_valid_years = $3, transaction_years = coalesce($4, transaction_years)', [p.relationship_years, p.idle_months, p.kyc_valid_years, p.transaction_years ?? null])
-  await appendAudit(c, k, { actor: by, action: `retention.config_changed.${p.relationship_years}.${p.idle_months}.${p.kyc_valid_years}`, entity: 'retention_config', ...(p.transaction_years === undefined ? {} : { detail: { transaction_years: p.transaction_years } }) })
+  await c.query(
+    `UPDATE retention_config SET relationship_years = $1, idle_months = $2, kyc_valid_years = $3, transaction_years = coalesce($4, transaction_years),
+            unanswered_days = coalesce($5, unanswered_days), draft_idle_months = coalesce($6, draft_idle_months)`,
+    [p.relationship_years, p.idle_months, p.kyc_valid_years, p.transaction_years ?? null, p.unanswered_days ?? null, p.draft_idle_months ?? null],
+  )
+  const later = Object.fromEntries(LATER_PERIODS.filter((key) => p[key] !== undefined).map((key) => [key, p[key]]))
+  await appendAudit(c, k, { actor: by, action: `retention.config_changed.${p.relationship_years}.${p.idle_months}.${p.kyc_valid_years}`, entity: 'retention_config', ...(Object.keys(later).length ? { detail: later } : {}) })
 }
 
 async function applyHold(c: Tx, k: Keyring, by: string, userId: string, hold: boolean) {
@@ -509,9 +518,11 @@ export function packChanges(from: RegimePack, to: RegimePack): Detail[] {
     before.delete(id(t))
   }
   for (const key of before.keys()) out.push({ label: `Removed text ${key}`, value: before.get(key)!.body })
-  const settings = Object.keys(to).filter((k) => k !== 'legal_texts' && k !== 'key' && k !== 'version') as Array<keyof RegimePack>
+  // a pack stored by an older release may lack a setting the active one has: going back to it drops that setting to the default
+  const settings = [...new Set([...Object.keys(to), ...Object.keys(from)])].filter((k) => k !== 'legal_texts' && k !== 'key' && k !== 'version') as Array<keyof RegimePack>
   for (const k of settings) {
-    if (JSON.stringify(from[k]) !== JSON.stringify(to[k])) out.push({ label: `Changed setting ${k}`, value: JSON.stringify(to[k]) })
+    if (JSON.stringify(from[k]) !== JSON.stringify(to[k]))
+      out.push({ label: `Changed setting ${k}`, value: to[k] === undefined ? 'Not in this pack: the software\'s default applies.' : JSON.stringify(to[k]) })
   }
   return out
 }
@@ -528,7 +539,7 @@ export async function describeRequest(x: Ctx, kind: string, payload: Record<stri
     const u = await personOf(payload.user_id)
     return [{ label: 'Disable the account of', value: u }]
   }
-  if (kind === 'retention_config') return [{ label: 'Years after a relationship ends', value: shown(payload.relationship_years) }, { label: 'Months without sign-in that end a relationship', value: shown(payload.idle_months) }, { label: 'Years an identity check stays valid', value: shown(payload.kyc_valid_years) }, ...(payload.transaction_years === undefined ? [] : [{ label: 'Years payment details are kept', value: shown(payload.transaction_years) }]), { label: 'Before approving', value: 'A shorter period can delete records at the next run, and that cannot be undone.' }]
+  if (kind === 'retention_config') return [{ label: 'Years after a relationship ends', value: shown(payload.relationship_years) }, { label: 'Months without sign-in that end a relationship', value: shown(payload.idle_months) }, { label: 'Years an identity check stays valid', value: shown(payload.kyc_valid_years) }, ...(payload.transaction_years === undefined ? [] : [{ label: 'Years payment details are kept', value: shown(payload.transaction_years) }]), ...(payload.unanswered_days === undefined ? [] : [{ label: 'Days the unanswered rows of a lead’s list are kept after the deal ends', value: shown(payload.unanswered_days) }]), ...(payload.draft_idle_months === undefined ? [] : [{ label: 'Months without a change that end a draft for those rows', value: shown(payload.draft_idle_months) }]), { label: 'Before approving', value: 'A shorter period can delete records at the next run, and that cannot be undone.' }]
   if (kind === 'policy_change') return [
     { label: 'Links with their own terms', value: payload.per_link_terms ? 'allowed' : 'not allowed' },
     { label: 'Open links', value: payload.generic_links ? 'allowed' : 'only invitations to a named address' },

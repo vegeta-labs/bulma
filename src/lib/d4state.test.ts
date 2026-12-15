@@ -125,7 +125,7 @@ describe('deal states from live', () => {
     expect(decideLife('closing_requested', 'withdraw_closing', good('reviewer'))).toEqual({
       ok: true,
       to: 'live',
-      effects: ['resume_links_paused_for_closing'],
+      effects: ['resume_links_paused_for_closing', 'clear_closing_decisions'],
     })
     expect(afterClosingEnds({ disabled: true, closingPaused: true })).toEqual({ disabled: true, closingPaused: false })
     expect(afterClosingEnds({ disabled: false, closingPaused: true })).toEqual({ disabled: false, closingPaused: false })
@@ -177,7 +177,7 @@ describe('deal states from live', () => {
     expect(decideLife('closing', 'return_to_live', { ...good('reviewer'), openReleaseOrder: true, moneyNotSentNote: 'Bank confirms nothing left.' })).toEqual({
       ok: true,
       to: 'live',
-      effects: ['void_release_order', 'resume_links_paused_for_closing'],
+      effects: ['void_release_order', 'resume_links_paused_for_closing', 'clear_closing_decisions', 'end_task_list'],
     })
   })
 
@@ -205,6 +205,8 @@ describe('deal states from live', () => {
     expect(decideLife('live', 'cancel', { ...good('reviewer'), reviewerConflicted: true }).ok).toBe(false)
     expect(decideLife('live', 'cancel', { ...good('lead'), cancelRequest: { by: 'reviewer', userId: 'u-rev1' } }).ok).toBe(false)
     expect(decideLife('live', 'cancel', good('reviewer'))).toEqual({ ok: true, to: 'cancelled', effects: ['apply_cancel_to_each_investor', 'notify_all'] })
+    // R-CLS-02: only a closing deal has a task list to end
+    expect(decideLife('closing', 'cancel', good('reviewer'))).toEqual({ ok: true, to: 'cancelled', effects: ['apply_cancel_to_each_investor', 'notify_all', 'end_task_list'] })
   })
 
   it('TC-DEAL-07 each investor on cancellation, by the table', () => {
@@ -348,6 +350,8 @@ describe('who a step waits on', () => {
       held: 0n,
       due: 100n,
       invested: null,
+      consumed: null,
+      dealClosed: false,
       identityReview: false,
     }
     const f: StatusFacts = { invitation: 'active', qualified: true, statementExpired: false, waitlisted: false, participation: part }
@@ -1151,8 +1155,10 @@ describe('D4 messages (R-COM-01..04, R-CMP-03)', () => {
     expect(messageRefusal(f)).toBeNull()
     expect(messageRefusal({ ...f, isLead: false, state: 'closed', held: true, bulkAllowed: false })).toBe('Only the lead or a co-lead can do this.')
     for (const state of ['closing_requested', 'closing'] as const) expect(messageRefusal({ ...f, state })).toBeNull()
-    for (const state of ['draft', 'approved', 'closed', 'cancelled', 'archived', 'settled'] as AnyDealState[])
+    for (const state of ['draft', 'approved', 'cancelled', 'archived', 'settled'] as AnyDealState[])
       expect(messageRefusal({ ...f, state, held: true }), state).toBe('Messages can be sent only while the deal is live or closing.')
+    // after closing only company updates (R-COM-05, PRD v0.35; TC-COM-03)
+    expect(messageRefusal({ ...f, state: 'closed', held: true })).toBe('After closing, write a company update to the investors instead.')
     expect(messageRefusal({ ...f, held: true, bulkAllowed: false })).toBe('The operator has paused this deal.')
     expect(messageRefusal({ ...f, bulkAllowed: false })).toBe('The operator has turned off messages to many investors at once.')
     expect(messageRefusal({ ...f, bulk: false, bulkAllowed: false })).toBeNull()

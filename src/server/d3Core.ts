@@ -67,8 +67,16 @@ export async function holdsOn(c: Q, deal: Pick<D3Deal, 'id' | 'lead_user'>): Pro
 /** What every deal gate reads. A sandbox deal after the switch counts as held: nothing new may happen on it. */
 export async function dealGateFacts(c: Q, deal: D3Deal): Promise<DealGateFacts> {
   const holds = await holdsOn(c, deal)
-  return { state: deal.state, holds: deal.from_sandbox ? { ...holds, instance: true } : holds, finalConfirmed: false }
+  return { state: deal.state, holds: deal.from_sandbox ? { ...holds, instance: true } : holds, finalConfirmed: await finalConfirmed(c, deal.id) }
 }
+
+/** R-CLS-04: the final amounts are confirmed while the deal has a closing snapshot that was not invalidated. */
+export const finalConfirmed = async (c: Q, dealId: string) =>
+  (await c.query('SELECT 1 FROM closing_snapshot WHERE deal_id = $1 AND invalidated_at IS NULL', [dealId])).rowCount! > 0
+
+/** R-CLS-06.1: a payout was recorded that did not settle the deal, and nobody has accepted it or recorded the money coming back. */
+export const payoutExceptionOpen = async (c: Q, dealId: string) =>
+  (await c.query("SELECT 1 FROM disbursement WHERE deal_id = $1 AND exception = 'open'", [dealId])).rowCount! > 0
 
 export async function packOf(c: Q, deal: Pick<D3Deal, 'pack_id'>): Promise<RegimePack | null> {
   return deal.pack_id ? packContent(c, deal.pack_id) : null
@@ -310,7 +318,9 @@ export async function participationFacts(
   c: Q,
   p: ParticipationKey,
   today: string,
-): Promise<Omit<OwnParticipationFacts, 'accountAcknowledged'> & { held: bigint; transferMarked: boolean; signatureId: string | null }> {
+): Promise<
+  Omit<OwnParticipationFacts, 'accountAcknowledged'> & { held: bigint; transferMarked: boolean; signatureId: string | null; signatureCurrent: boolean }
+> {
   const ent = (
     await c.query<{ current_version: number; rejected_at: Date | null }>('SELECT current_version, rejected_at FROM legal_entity WHERE id = $1', [p.entity_id])
   ).rows[0]!
@@ -343,10 +353,24 @@ export async function participationFacts(
     held,
     transferMarked: (await c.query('SELECT 1 FROM transfer_mark WHERE participation_id = $1', [p.id])).rowCount! > 0,
     signatureId: sig?.id ?? null,
+    // R-CLS-01.2: signed for the identity as it is now (a re-sign asked for is a pending reconfirmation, read above)
+    signatureCurrent: signed && sig!.entity_version === ent.current_version && p.entity_version === ent.current_version,
   }
 }
 
 /** §5.2 status of one participation from its real facts, for staff and the lead. */
+/** §5.2, C-FEE-4: the confirmed final investment, the cash it uses, and whether the deal is closed, read as they are now. */
+export async function finalFacts(c: Q, participationId: string): Promise<{ invested: bigint | null; consumed: bigint | null; dealClosed: boolean }> {
+  const r = (
+    await c.query<{ invested: string | null; consumed: string | null; closed: boolean }>(
+      "SELECT p.invested_minor::text AS invested, p.cash_consumed_minor::text AS consumed, d.state = 'closed' AS closed FROM participation p JOIN deal d ON d.id = p.deal_id WHERE p.id = $1",
+      [participationId],
+    )
+  ).rows[0]
+  if (!r) throw new Error('participation not found')
+  return { invested: r.invested === null ? null : BigInt(r.invested), consumed: r.consumed === null ? null : BigInt(r.consumed), dealClosed: r.closed }
+}
+
 export async function participationStatus(
   c: Q,
   p: ParticipationKey,
@@ -372,7 +396,7 @@ export async function participationStatus(
         transferMarked: f.transferMarked,
         held: f.held,
         due: BigInt(p.cash_due_minor),
-        invested: p.invested_minor === null ? null : BigInt(p.invested_minor),
+        ...(await finalFacts(c, p.id)),
         identityReview: f.identityReview,
       },
     },

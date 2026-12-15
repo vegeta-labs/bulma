@@ -389,6 +389,27 @@ export const ALLOWED_FIELDS: ReadonlySet<string> = new Set([
   'with_operator_label',
   'withdrawals',
   'your_money',
+  // D5 (closing), looked at 2026-12-12 on the first export after merging main into D5: in the demo deal's answers they hold
+  // only false, null, empty lists, 'not_yet', the threshold 2500 bps and the content hash of an empty controller list
+  'bank_account',
+  'batches',
+  'can_approve',
+  'certificate',
+  'current',
+  'decision_note',
+  'due_by',
+  'investment_records',
+  'late',
+  'list_confirmed',
+  'list_sha256',
+  'one_by_one',
+  'payout_exception',
+  'payouts',
+  'record',
+  'still_out_minor',
+  'tasks',
+  'tax_document',
+  'threshold_bps',
 ])
 
 // The field names a JSON or CSV file in the pack may carry besides the answers' (plan §5.7; reviewer finding M2, 2026-11-26):

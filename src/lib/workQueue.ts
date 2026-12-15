@@ -3,7 +3,7 @@
 // (`work_item_assignment`, tech design §3).
 import { daysInStatus } from './participation.ts'
 
-/** R-OPS-02's list, in its order. Release orders and payout exceptions come with D5. */
+/** R-OPS-02's list, in its order. */
 export const WORK_KINDS = [
   'deal_review',
   'content_approval',
@@ -17,6 +17,8 @@ export const WORK_KINDS = [
   'reconfirm_silent',
   'withdrawal',
   'closing',
+  'release_sheet',
+  'payout_exception',
   'unallocated',
   'statement_import',
   'complaint',
@@ -36,6 +38,8 @@ export const WORK_LABEL: Record<WorkKind, string> = {
   reconfirm_silent: 'No answer to a reconfirmation',
   withdrawal: 'Withdrawal to decide',
   closing: 'Closing',
+  release_sheet: 'Release sheet to approve',
+  payout_exception: 'Payout to sort out',
   unallocated: 'Money not yet assigned',
   statement_import: 'Statement import to confirm',
   complaint: 'Complaint to acknowledge',

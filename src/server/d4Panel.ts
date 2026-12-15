@@ -5,6 +5,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify'
 import { z } from 'zod'
 import { csvCell } from '../lib/csv.ts'
 import { howToChange, SELF_SERVICE_FIELDS } from '../lib/change.ts'
+import { decisionMade } from '../lib/closing.ts'
 import { rowActions, type RowActionFacts, type RowActionView } from '../lib/dealLife.ts'
 import { activeHold, canAdministerDeal } from '../lib/gate.ts'
 import type { AudienceRow } from '../lib/message.ts'
@@ -36,6 +37,7 @@ import {
   lockInstanceShare,
   participationStatus,
   packOf,
+  payoutExceptionOpen,
   policyNow,
   REAL_SINCE,
   type D3Deal,
@@ -44,6 +46,7 @@ import {
   type Snapshot,
 } from './d3Core.ts'
 import { MONEY_ARRIVED } from './d4Life.ts'
+import { closingPeople } from './d5Closing.ts'
 import { loadMoney } from './ledger.ts'
 import { termsOfInvitation } from './reconfirm.ts'
 import { Refused } from './requests.ts'
@@ -152,12 +155,18 @@ export function registerD4Panel(app: FastifyInstance, d: D4PanelDeps) {
     ).rows
     const rows: PanelRow[] = []
     const metrics: MetricsRow[] = []
-    const held = activeHold((await dealGateFacts(c, deal)).holds)
+    const gate = await dealGateFacts(c, deal)
+    const held = activeHold(gate.holds)
+    const payoutException = await payoutExceptionOpen(c, deal.id)
     const changeOpen = (await c.query("SELECT 1 FROM change_request WHERE deal_id = $1 AND state IN ('submitted', 'reviewed')", [deal.id])).rowCount! > 0
+    // §5.2: while closing is asked for, someone not yet paid in full waits on the lead until the lead has decided for them
+    const decided =
+      deal.state === 'closing_requested' ? new Set((await closingPeople(c, deal, today, d.qualified)).filter(decisionMade).map((p) => p.id)) : new Set<string>()
     const act = (inv: { state: string; terms_snapshot: FrozenTerms | null }, part: RowActionFacts['part']) =>
       rowActions({
         state: deal.state,
-        payoutException: false,
+        payoutException,
+        finalConfirmed: gate.finalConfirmed,
         isLead: lead,
         invitationActive: inv.state === 'active',
         termsFrozen: inv.terms_snapshot !== null,
@@ -190,6 +199,7 @@ export function registerD4Panel(app: FastifyInstance, d: D4PanelDeps) {
         const view = leadRowView(s, {
           kycAwaitingReviewer: false,
           dealState: deal.state,
+          // no participation, so no closing decision (and no status before funded that waits on one)
           closingDecisionMade: false,
           moneyOnHand: false,
           held: false,
@@ -230,7 +240,7 @@ export function registerD4Panel(app: FastifyInstance, d: D4PanelDeps) {
           {
             kycAwaitingReviewer: kyc?.status === 'pending_review',
             dealState: deal.state,
-            closingDecisionMade: false,
+            closingDecisionMade: decided.has(p.id),
             moneyOnHand: f.onHand > 0n,
             held: f.hold > 0n,
             refundOpen,

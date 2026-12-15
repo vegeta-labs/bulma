@@ -21,9 +21,10 @@ interface SentTo {
   why?: string
   mail?: 'queued' | 'sent' | 'not_delivered'
 }
+type MessageKind = 'bulk' | 'single' | 'company_update'
 interface ArchiveMessage {
   id: string
-  kind: 'bulk' | 'single'
+  kind: MessageKind
   filter: Filter | null
   to: string | null
   author: string
@@ -51,6 +52,10 @@ export function groupWords(f: Filter | null) {
   ].filter(Boolean)
   return parts.length ? parts.join(', ') : 'everyone on the list'
 }
+
+/** Whom a message went to, in words; `one` names the single person when it is known. */
+const toWords = (m: { kind: MessageKind; filter: Filter | null }, one = 'one person') =>
+  m.kind === 'single' ? `to ${one}` : m.kind === 'company_update' ? 'to the investors (a company update)' : `to ${groupWords(m.filter)}`
 
 const query = (f: Filter) =>
   new URLSearchParams({
@@ -89,11 +94,13 @@ function Compose({
   single,
   onClearSingle,
   onSaved,
+  companyUpdate,
 }: {
   dealId: string
   single: { invitation_id: string; name: string } | null
   onClearSingle: () => void
   onSaved: () => void
+  companyUpdate: boolean
 }) {
   const [filter, setFilter] = useState<Filter>({})
   const [subject, setSubject] = useState('')
@@ -104,7 +111,8 @@ function Compose({
   const submit = (e: FormEvent) => {
     e.preventDefault()
     void run(async () => {
-      const to = single ? { invitation_id: single.invitation_id } : { filter }
+      // R-COM-05: once closed, only a company update to the investors; the server picks who they are at the send
+      const to = companyUpdate ? { investors: true } : single ? { invitation_id: single.invitation_id } : { filter }
       setSaved(await api<{ needs_approval: boolean }>(`/api/deals/${dealId}/mail`, 'POST', { to, subject, body }))
       setSubject('')
       setBody('')
@@ -113,8 +121,13 @@ function Compose({
   }
   return (
     <form onSubmit={submit} data-testid="compose">
-      <h3>{single ? `Write to ${single.name}` : 'Write to a group'}</h3>
-      {single ? (
+      <h3>{companyUpdate ? 'Write a company update' : single ? `Write to ${single.name}` : 'Write to a group'}</h3>
+      {companyUpdate ? (
+        <p className="hint" data-testid="company-update-note">
+          The deal is closed. A company update goes only to the people who hold an investment in this deal, and it is kept here. Nobody who did not
+          invest gets it. Replies go to your own email address.
+        </p>
+      ) : single ? (
         <button type="button" className="secondary small" onClick={onClearSingle}>
           Write to a group instead
         </button>
@@ -158,10 +171,12 @@ function Compose({
           <Audience dealId={dealId} filter={filter} />
         </>
       )}
-      <p className="hint">
-        The message is a promotion: it opens with the risk warning, and it reaches only people who may see this deal today. Anyone else still taking part gets a
-        notice with nothing in it but a link to sign in. Replies go to your own email address.
-      </p>
+      {!companyUpdate && (
+        <p className="hint">
+          The message is a promotion: it opens with the risk warning, and it reaches only people who may see this deal today. Anyone else still taking part gets a
+          notice with nothing in it but a link to sign in. Replies go to your own email address.
+        </p>
+      )}
       <label>
         Subject
         <input required maxLength={MESSAGE_SUBJECT_MAX} value={subject} onChange={(e) => setSubject(e.target.value)} />
@@ -273,7 +288,7 @@ function Archive({ dealId, version, onChange }: { dealId: string; version: numbe
             <div>
               <strong>{m.subject}</strong>{' '}
               <span className="hint">
-                {m.kind === 'single' ? `to ${m.to ?? 'one person'}` : `to ${groupWords(m.filter)}`}, by {m.author}
+                {toWords(m, m.to ?? 'one person')}, by {m.author}
                 {m.sent_at ? `, sent ${m.sent_at.slice(0, 10)}` : ''}
               </span>
               <p className="legal">{m.body}</p>
@@ -303,16 +318,24 @@ export function DealMail({
   onClearSingle,
   version,
   onChange,
+  companyUpdate = false,
 }: {
   dealId: string
   single: PanelRow | null
   onClearSingle: () => void
   version: number
   onChange: () => void
+  companyUpdate?: boolean
 }) {
   return (
     <div data-testid="deal-mail">
-      <Compose dealId={dealId} single={single && { invitation_id: single.invitation_id, name: single.name }} onClearSingle={onClearSingle} onSaved={onChange} />
+      <Compose
+        dealId={dealId}
+        single={companyUpdate ? null : single && { invitation_id: single.invitation_id, name: single.name }}
+        onClearSingle={onClearSingle}
+        onSaved={onChange}
+        companyUpdate={companyUpdate}
+      />
       <Archive dealId={dealId} version={version} onChange={onChange} />
     </div>
   )
@@ -321,7 +344,7 @@ export function DealMail({
 interface WaitingMessage {
   id: string
   deal_code: string
-  kind: 'bulk' | 'single'
+  kind: MessageKind
   filter: Filter | null
   subject: string
   body: string
@@ -348,7 +371,7 @@ function MailApproval({ m, onDone }: { m: WaitingMessage; onDone: () => void }) 
       <div>
         <strong>{m.subject}</strong>{' '}
         <span className="hint">
-          deal {m.deal_code}, {m.kind === 'single' ? 'to one person' : `to ${groupWords(m.filter)}`}
+          deal {m.deal_code}, {toWords(m)}
         </span>
         <p className="legal">{m.body}</p>
         <p className="mono">{m.content_sha256}</p>

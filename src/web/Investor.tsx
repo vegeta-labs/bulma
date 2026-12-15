@@ -848,7 +848,7 @@ export function SandboxOutbox() {
 }
 
 export function RetentionSettings() {
-  const { data } = useLoad<{ relationship_years: number; idle_months: number; kyc_valid_years: number; transaction_years: number }>('/api/retention-config')
+  const { data } = useLoad<{ relationship_years: number; idle_months: number; kyc_valid_years: number; transaction_years: number; unanswered_days: number; draft_idle_months: number }>('/api/retention-config')
   const [f, setF] = useState<Record<string, string>>({})
   const [saved, setSaved] = useState('')
   const { error, run } = useRun()
@@ -863,7 +863,7 @@ export function RetentionSettings() {
         if (n === null) throw new Error('Give each period as a whole number. Nothing was changed.')
         return n
       }
-      const r = await api<{ requestId?: string }>('/api/retention-config', 'PUT', { relationship_years: period('relationship_years'), idle_months: period('idle_months'), kyc_valid_years: period('kyc_valid_years'), transaction_years: period('transaction_years') })
+      const r = await api<{ requestId?: string }>('/api/retention-config', 'PUT', { relationship_years: period('relationship_years'), idle_months: period('idle_months'), kyc_valid_years: period('kyc_valid_years'), transaction_years: period('transaction_years'), unanswered_days: period('unanswered_days'), draft_idle_months: period('draft_idle_months') })
       setSaved(r.requestId ? 'Sent. It takes effect when a second admin approves it.' : 'Saved.')
     })
   }
@@ -874,6 +874,8 @@ export function RetentionSettings() {
         {field('idle_months', 'Months without sign-in that end a relationship')}
         {field('kyc_valid_years', 'Years an identity check stays valid')}
         {field('transaction_years', 'Years payment details are kept, counted from each payment (at most 10)')}
+        {field('unanswered_days', "Days after a deal's list ends that it keeps someone who never answered")}
+        {field('draft_idle_months', 'Months untouched after which a draft, or a deal sent back for changes, counts as ended for its list')}
         <Problem error={error} />
         {saved && <p role="status">{saved}</p>}
         <button type="submit" className="secondary">Save</button>

@@ -40,4 +40,4 @@ When you work with an AI coding agent:
 - Have the agent run the checks in [Verification](verification.md) before you rely on a change.
 - Keep business rules and money calculations in `src/lib/`, in whole numbers, as described in [Architecture](architecture.md). Keep the Python oracle in `scripts/oracle/` independent: if a rule changes, rewrite it from the written requirements, not from the TypeScript.
 
-Closing a deal is not built yet. See the [README](../../README.md) for what is done so far.
+See the [README](../../README.md) for what is done so far.

@@ -59,17 +59,17 @@ interface OpenLink {
 const Uuid = z.uuid()
 const Hash = z.string().regex(/^[0-9a-f]{64}$/)
 const Token = z.string().min(20).max(200)
-const FILE_LIMIT = 15 * 1024 * 1024
+export const FILE_LIMIT = 15 * 1024 * 1024
 const NOT_VALID = 'This link has expired or is not valid.'
 const DAY_MS = 86_400_000
-const ALLOWED: Array<{ type: string; magic: Buffer }> = [
+export const ALLOWED: Array<{ type: string; magic: Buffer }> = [
   { type: 'application/pdf', magic: Buffer.from('%PDF-') },
   { type: 'image/png', magic: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
   { type: 'image/jpeg', magic: Buffer.from([0xff, 0xd8, 0xff]) },
 ]
 
 const hashLink = (k: Keyring, token: string) => k.hmac(`investee-link\0${token}`)
-const investeeConfig = async (q: Q) =>
+export const investeeConfig = async (q: Q) =>
   (
     await q.query<{ investee_link_days: number; investee_reminder_hours: number; investee_valid_days: number }>(
       'SELECT investee_link_days, investee_reminder_hours, investee_valid_days FROM deal_config WHERE id = 1',

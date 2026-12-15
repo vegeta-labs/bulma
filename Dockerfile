@@ -2,6 +2,9 @@
 FROM node:22-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
+# Goten's engine package (decision K) is a `file:` dependency: it must be in the image before `npm ci`, and match the SHA-256 Goten recorded
+COPY vendor/goten ./vendor/goten
+RUN cd vendor/goten && sha256sum -c SHA256SUMS
 # no install scripts: argon2 loads its bundled prebuilt binary at run time
 RUN npm ci --ignore-scripts
 COPY tsconfig.json vite.config.ts ./

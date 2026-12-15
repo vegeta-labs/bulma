@@ -29,6 +29,7 @@ import {
 import { adminTx, changePolicy, Refused, requestPaymentChange, reviewerTx, type Ctx, type PolicyInput } from './requests.ts'
 import type { MailQueue } from './outbox.ts'
 import { apply, hasStake as stakeIn, loadMoney, recordReceipt, save } from './ledger.ts'
+import { voidSheetsUnderHold } from './d5Release.ts'
 
 export interface D3OpsDeps {
   db: Db
@@ -141,6 +142,8 @@ export function registerD3Ops(app: FastifyInstance, d: D3OpsDeps) {
       // the reason may hold personal information or tip someone off, so it stays out of the audit row
       await appendAudit(c, d.k, { actor: who.id, action: `hold.applied.${b.level}`, entity: id })
       for (const m of await owing(c, scopeOf(b.level), b.level === 'instance' ? [] : [b.target_id])) await urgent(c, m, 'hold')
+      // R-CLS-06: a hold stops the release sheets of every deal it covers
+      await voidSheetsUnderHold(c, d, b.level, b.target_id ?? null, who.id)
     })
     await d.mail.flush()
     return { ok: true }
@@ -499,7 +502,9 @@ export function registerD3Ops(app: FastifyInstance, d: D3OpsDeps) {
       await d.db.query(
         `SELECT t.id, t.kind, t.version, t.body, t.needs_deed, t.is_placeholder, t.sha256,
                 EXISTS (SELECT 1 FROM promotion_approval a WHERE a.subject_kind = 'template' AND a.subject_id = t.id::text AND a.content_sha256 = t.sha256 AND a.created_at >= ${REAL_SINCE}) AS approved
-           FROM document_template t WHERE t.kind = 'deal_sheet' ORDER BY t.version DESC LIMIT 5`,
+           FROM (SELECT *, row_number() OVER (PARTITION BY kind ORDER BY version DESC) AS rank FROM document_template) t
+          -- the newest five of each kind: the deal sheet and the investment certificate (R-CLS-05)
+          WHERE t.rank <= 5 ORDER BY t.kind DESC, t.version DESC`,
       )
     ).rows,
   }))

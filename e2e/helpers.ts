@@ -6,6 +6,7 @@ import pg from 'pg'
 import { renderPdf } from '../src/server/pdf.ts'
 import { codeAt, stepOf } from '../src/lib/totp.ts'
 import { roleUrl, TEST_URL } from '../src/store/testdb.ts'
+import { controllerListHash } from '../src/lib/controllers.ts'
 
 export const PW = 'a-long-enough-password'
 // a real PDF: deal files are checked for a warning cover on upload (decision R26)
@@ -102,8 +103,12 @@ export const section = (page: Page, s: string) => page.getByTestId(`section-${s}
 export const saved = (page: Page) => expect(page.getByTestId('save-status')).toHaveText('Saved.')
 
 /** A lead's deal, made on screen, approved by a reviewer on screen and launched (E2E-01). */
-/** A live deal; `full: 'stop'` stops at the allocation and opens a waiting list (R-ALO-03, R-ALO-04). */
-export async function liveDeal(browser: Browser, opts: { full?: 'stop' } = {}) {
+/** A live deal; `full: 'stop'` stops at the allocation and opens a waiting list (R-ALO-03, R-ALO-04); equity unless `instrument` says otherwise. */
+export async function liveDeal(
+  browser: Browser,
+  opts: { full?: 'stop'; instrument?: 'equity' | 'cln' | 'fund_units'; allocation?: string; minimum?: string; price?: string } = {},
+) {
+  const instrument = opts.instrument ?? 'equity'
   await sql("UPDATE deal_config SET embed_hosts = ARRAY['decks.example.test'] WHERE id = 1")
   const lead = await person(browser, 'lead')
   await addEntity(lead.page)
@@ -126,10 +131,17 @@ export async function liveDeal(browser: Browser, opts: { full?: 'stop' } = {}) {
   await saved(p)
   await section(p, 'terms')
   await p.getByLabel(/^Currency/).selectOption('GBP')
-  await p.getByLabel(/^Instrument/).selectOption('equity')
-  await p.getByLabel(/^Share price/).fill('0.015')
-  await p.getByLabel(/^Pre-money valuation/).fill('5,000,000')
-  await p.getByLabel(/^SPV allocation/).fill('300,000')
+  await p.getByLabel(/^Instrument/).selectOption(instrument)
+  if (instrument === 'equity') {
+    await p.getByLabel(/^Share price/).fill(opts.price ?? '0.015')
+    await p.getByLabel(/^Pre-money valuation/).fill('5,000,000')
+  } else if (instrument === 'cln') {
+    await p.getByLabel(/^Valuation cap type/).selectOption('pre_money')
+    await p.getByLabel(/^Valuation cap(?! type)/).fill('6,000,000')
+    await p.getByLabel(/^Discount/).fill('20')
+  } else await p.getByLabel(/^Fund description/).fill('A fictional fund of unlisted companies.')
+  await p.getByLabel(/^SPV allocation/).fill(opts.allocation ?? '300,000')
+  if (opts.minimum) await p.getByLabel(/^Minimum commitment/).fill(opts.minimum)
   if (opts.full === 'stop') await p.getByLabel(/^When the allocation is full/).selectOption('stop_and_waitlist')
   await p.getByLabel(/^Default voter/).selectOption('lead')
   await saved(p)
@@ -154,6 +166,7 @@ export async function liveDeal(browser: Browser, opts: { full?: 'stop' } = {}) {
   await saved(p)
   await section(p, 'review')
   await p.getByTestId('attest-board').check()
+  if (instrument === 'fund_units') await p.getByTestId('attest-fund').check()
   await saved(p)
   await p.getByRole('button', { name: 'Submit for review' }).click()
   await expect(p.getByTestId('deal-state')).toHaveText('With the reviewer')
@@ -269,4 +282,80 @@ export async function readableInBothThemes(page: Page, where: string) {
       problems.push(`no name: ${line.trim()}`)
   }
   expect(problems, `M-04 at ${where}`).toEqual([])
+}
+
+/** Someone who controls the deal's company, passed, and the list confirmed by a reviewer (decision R22), as the D3 server tests seed it. */
+export async function passControllers(dealId: string) {
+  const [row] = await sql<{ investee: string; lead: string }>(
+    'SELECT i.id AS investee, d.lead_user AS lead FROM investee i JOIN deal d ON d.id = i.deal_id WHERE d.id = $1',
+    [dealId],
+  )
+  const id = randomUUID()
+  await sql(
+    "INSERT INTO investee_controller (id, investee_id, name, email, kind, ownership_bps, status, decided_by, decided_at, expires_on, added_by) VALUES ($1, $2, 'Cora Control', $3, 'controller', 0, 'approved', $4, now(), '2099-12-31', $4)",
+    [id, row!.investee, `cora.${id.slice(0, 8)}@example.test`, row!.lead],
+  )
+  const list = await sql<{ id: string; name: string; email: string; kind: 'owner' | 'controller'; ownership_bps: number }>(
+    'SELECT id, name, email, kind, ownership_bps FROM investee_controller WHERE investee_id = $1 AND removed_at IS NULL',
+    [row!.investee],
+  )
+  const sha = controllerListHash(list.map((r) => ({ id: r.id, name: r.name, email: r.email, kind: r.kind, ownershipBps: r.ownership_bps })))
+  await sql(
+    'INSERT INTO controller_list_review (investee_id, list_sha256, confirmed_by) VALUES ($1, $2, $3) ON CONFLICT (investee_id) DO UPDATE SET list_sha256 = $2',
+    [row!.investee, sha, row!.lead],
+  )
+}
+
+/** Someone with an account, renamed so the list tells them apart. */
+export async function investor(browser: Browser, who: string, name: string) {
+  const p = await person(browser, who)
+  await sql('UPDATE user_account SET name = $2 WHERE email = $1', [p.email, name])
+  return p
+}
+
+/** An investor joins through the lead's first link, or the one whose note is `link`. */
+export async function onTheDeal(browser: Browser, lead: { page: import('@playwright/test').Page }, who: string, name: string, kycPassed = true, link?: string) {
+  const inv = await investor(browser, who, name)
+  const rows = lead.page.getByTestId('live-tools').getByTestId('link-row')
+  const first = link ? rows.filter({ hasText: link }) : rows.first()
+  await first.getByRole('button', { name: 'Show link' }).click()
+  const url = new URL(await first.getByTestId('link-url').innerText(), 'http://127.0.0.1')
+  await inv.page.goto(`${url.pathname}${url.search}`)
+  await expect(inv.page.getByTestId('invite-page')).toBeVisible()
+  await qualifyOnScreen(inv.page)
+  await addEntity(inv.page, name)
+  if (kycPassed) await approveKyc(inv.email)
+  await inv.page.goto('/')
+  await inv.page.getByTestId('my-deals').getByRole('link', { name: 'Seedling Round' }).click()
+  return inv
+}
+
+export const approveKyc = (email: string) =>
+  sql(
+    "INSERT INTO kyc_case (id, entity_id, entity_version, provider, status, decided_at, expires_on) SELECT gen_random_uuid(), e.id, e.current_version, 'manual', 'approved', now(), '2029-01-01' FROM legal_entity e JOIN user_account u ON u.id = e.owner_user WHERE u.email = $1",
+    [email],
+  )
+
+export async function committedAndSigned(
+  browser: Browser,
+  lead: { page: import('@playwright/test').Page },
+  who: string,
+  name: string,
+  amount = '10,000',
+  link?: string,
+) {
+  const inv = await onTheDeal(browser, lead, who, name, true, link)
+  const commit = inv.page.getByTestId('commit')
+  await commit.getByLabel(/^Amount/).fill(amount)
+  await commit.getByRole('button', { name: 'Show what I would pay' }).click()
+  await expect(commit.getByTestId('quote')).toBeVisible()
+  await commit.getByLabel('Who is investing').selectOption({ label: name })
+  await commit.getByRole('button', { name: /^Commit / }).click()
+  const card = inv.page.getByTestId('participation')
+  await card.getByRole('button', { name: 'Deal sheet' }).click()
+  await card.getByLabel(/I have read this document/).check()
+  await card.getByLabel('Type your full name to sign').fill(name)
+  await card.getByRole('button', { name: 'Sign', exact: true }).click()
+  await expect(inv.page.getByTestId('instructions')).toBeVisible()
+  return inv
 }

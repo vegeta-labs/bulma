@@ -2,7 +2,9 @@
 // submit, so what the screen says and what is enforced cannot differ (R-DRF-06). An empty field is never read as 0.
 import { z } from 'zod'
 import { MAX_MINOR, platformFee, type FeeConfig } from './fees.ts'
+import { MAX_PRICE_MICROS as GOTEN_MAX_PRICE_MICROS } from '@vegeta/deal-calc/money'
 import { richTextPlain, richTextTooLong, safeHttpsUrl, validRichText } from './richText.ts'
+import { stableJson } from './snapshot.ts'
 
 export const SECTIONS = ['basics', 'company', 'terms', 'files', 'economics', 'review'] as const
 export type Section = (typeof SECTIONS)[number]
@@ -34,6 +36,8 @@ export const COMPANY_EXTRAS = ['registration_number', 'address'] as const
 export const MAX_DEAL_AMOUNT_MINOR = 100_000_000_000n
 export const MIN_PRE_MONEY_MINOR = 100_000n
 export const PLACEHOLDER_PRICE_MICROS = 1_000_000n
+/** Goten I-03: the highest share price its engine takes (1,000,000 a share, in micros); above it the allocation request is refused. */
+export const MAX_PRICE_MICROS = BigInt(GOTEN_MAX_PRICE_MICROS)
 export const MAX_CARRY_RECIPIENTS = 20
 const MOST = 'no more than the system can hold'
 const TEXT_MAX = 200
@@ -119,6 +123,8 @@ export interface Problem {
   label: string
   kind: 'missing' | 'invalid'
   message: string
+  /** Other fields the check read, as `section.path` in the draft (Codex r3 R11): a change to any of them is a change to the problem. */
+  reads?: string[]
 }
 
 const absent = (v: unknown) => v === undefined || v === null || v === ''
@@ -150,7 +156,21 @@ const validBps = (v: unknown, max: number): v is number => typeof v === 'number'
 /** Every problem in the draft; empty means it can go to review. */
 export function draftProblems(d: Draft, c: DraftContext): Problem[] {
   const out: Problem[] = []
-  const add = (section: Section, field: string, label: string, kind: Problem['kind'], message: string) => out.push({ section, field, label, kind, message })
+  // the fields the checks being run depend on besides their own (`within`), and those one check compares with (`reads`)
+  let scope: string[] = []
+  const add = (section: Section, field: string, label: string, kind: Problem['kind'], message: string, reads: string[] = []) => {
+    const all = [...scope, ...reads]
+    out.push({ section, field, label, kind, message, ...(all.length ? { reads: all } : {}) })
+  }
+  const within = <T>(reads: string[], f: () => T): T => {
+    const was = scope
+    scope = [...was, ...reads]
+    try {
+      return f()
+    } finally {
+      scope = was
+    }
+  }
 
   const text = (section: Section, field: string, label: string, v: unknown, required: boolean, max = TEXT_MAX) => {
     if (absent(v) || (typeof v === 'string' && !v.trim())) {
@@ -212,27 +232,39 @@ export function draftProblems(d: Draft, c: DraftContext): Problem[] {
   choice('terms', 'currency', 'Currency', t.currency, CURRENCIES, true)
   choice('terms', 'round', 'Round', t.round, ROUNDS, false)
   choice('terms', 'instrument', 'Instrument', t.instrument, INSTRUMENTS, true)
-  if (t.instrument === 'equity') {
-    choice('terms', 'share_class', 'Share class', t.share_class, SHARE_CLASSES, false)
-    const price = amount('terms', 'share_price_micros', 'Share price', t.share_price_micros, true, 1n, MAX_MINOR, `more than 0, and ${MOST}`)
-    if (t.price_is_placeholder === true && price !== null && price !== PLACEHOLDER_PRICE_MICROS)
-      add('terms', 'share_price_micros', 'Share price', 'invalid', 'A placeholder share price must be 1.00.')
-    amount(
-      'terms',
-      'pre_money_minor',
-      'Pre-money valuation',
-      t.pre_money_minor,
-      true,
-      MIN_PRE_MONEY_MINOR,
-      MAX_MINOR,
-      `at least ${whole(MIN_PRE_MONEY_MINOR)}, and ${MOST}`,
-    )
-  } else if (t.instrument === 'cln' || t.instrument === 'safe' || t.instrument === 'asa') {
-    choice('terms', 'cap_type', 'Valuation cap type', t.cap_type, CAP_TYPES, false)
-    if (t.cap_type === 'pre_money' || t.cap_type === 'post_money')
-      amount('terms', 'cap_minor', 'Valuation cap', t.cap_minor, true, 1n, MAX_MINOR, `more than 0, and ${MOST}`)
-    if (!absent(t.discount_bps) && !validBps(t.discount_bps, 9_999)) add('terms', 'discount_bps', 'Discount', 'invalid', 'Discount must be from 0% to 99.99%.')
-  } else if (t.instrument === 'fund_units') text('terms', 'fund_description', 'Fund description', t.fund_description, false, LONG_TEXT_MAX)
+  // which of these apply depends on the instrument
+  within(['terms.instrument'], () => {
+    if (t.instrument === 'equity') {
+      choice('terms', 'share_class', 'Share class', t.share_class, SHARE_CLASSES, false)
+      const price = amount(
+        'terms',
+        'share_price_micros',
+        'Share price',
+        t.share_price_micros,
+        true,
+        1n,
+        MAX_PRICE_MICROS,
+        `more than 0, and no more than ${whole(MAX_PRICE_MICROS / 10_000n)} a share`,
+      )
+      if (t.price_is_placeholder === true && price !== null && price !== PLACEHOLDER_PRICE_MICROS)
+        add('terms', 'share_price_micros', 'Share price', 'invalid', 'A placeholder share price must be 1.00.', ['terms.price_is_placeholder'])
+      amount(
+        'terms',
+        'pre_money_minor',
+        'Pre-money valuation',
+        t.pre_money_minor,
+        true,
+        MIN_PRE_MONEY_MINOR,
+        MAX_MINOR,
+        `at least ${whole(MIN_PRE_MONEY_MINOR)}, and ${MOST}`,
+      )
+    } else if (t.instrument === 'cln' || t.instrument === 'safe' || t.instrument === 'asa') {
+      choice('terms', 'cap_type', 'Valuation cap type', t.cap_type, CAP_TYPES, false)
+      if (t.cap_type === 'pre_money' || t.cap_type === 'post_money')
+        within(['terms.cap_type'], () => amount('terms', 'cap_minor', 'Valuation cap', t.cap_minor, true, 1n, MAX_MINOR, `more than 0, and ${MOST}`))
+      if (!absent(t.discount_bps) && !validBps(t.discount_bps, 9_999)) add('terms', 'discount_bps', 'Discount', 'invalid', 'Discount must be from 0% to 99.99%.')
+    } else if (t.instrument === 'fund_units') text('terms', 'fund_description', 'Fund description', t.fund_description, false, LONG_TEXT_MAX)
+  })
 
   amount('terms', 'round_size_minor', 'Total round size', t.round_size_minor, false, 1n, MAX_MINOR, `more than 0, and ${MOST}`)
   const dealLimit = `more than 0 and at most ${whole(MAX_DEAL_AMOUNT_MINOR)}`
@@ -259,11 +291,12 @@ export function draftProblems(d: Draft, c: DraftContext): Problem[] {
       'Minimum commitment',
       'invalid',
       `The minimum commitment of ${whole(effectiveMin)} cannot be above the SPV allocation.`,
+      ['terms.allocation_minor'],
     )
 
   const minRaise = amount('terms', 'min_raise_minor', 'Minimum raise', t.min_raise_minor, false, 1n, MAX_DEAL_AMOUNT_MINOR, dealLimit)
   if (minRaise !== null && allocation !== null && minRaise > allocation)
-    add('terms', 'min_raise_minor', 'Minimum raise', 'invalid', 'Minimum raise cannot be above the SPV allocation.')
+    add('terms', 'min_raise_minor', 'Minimum raise', 'invalid', 'Minimum raise cannot be above the SPV allocation.', ['terms.allocation_minor'])
 
   if (!absent(t.target_close) && !realDate(t.target_close))
     add('terms', 'target_close', 'Target close date', 'invalid', 'Target close date must be a real date.')
@@ -295,12 +328,14 @@ export function draftProblems(d: Draft, c: DraftContext): Problem[] {
   if (deck?.kind === 'file') {
     if (!c.cleanDeckFile) add('files', 'deck', 'Pitch deck', 'invalid', 'Upload the pitch deck PDF and let it finish scanning, or remove it.')
   } else if (deck?.kind === 'link') {
-    if (safeHttpsUrl(deck.url) === null)
-      add('files', 'deck.url', 'Pitch deck link', 'invalid', 'Pitch deck link must be a secure web address, starting with https.')
-    if (!absent(deck.embed_url)) {
-      if (allowedEmbed(deck.embed_url, c.embedHosts) === null)
-        add('files', 'deck.embed_url', 'Pitch deck embed address', 'invalid', 'Pitch deck embed address must be https:// on a site the operator allows.')
-    }
+    within(['files.deck.kind'], () => {
+      if (safeHttpsUrl(deck.url) === null)
+        add('files', 'deck.url', 'Pitch deck link', 'invalid', 'Pitch deck link must be a secure web address, starting with https.')
+      if (!absent(deck.embed_url)) {
+        if (allowedEmbed(deck.embed_url, c.embedHosts) === null)
+          add('files', 'deck.embed_url', 'Pitch deck embed address', 'invalid', 'Pitch deck embed address must be https:// on a site the operator allows.')
+      }
+    })
   } else if (!absent(deck)) add('files', 'deck', 'Pitch deck', 'invalid', 'Choose a PDF or a link for the pitch deck.')
 
   // economics (R-DRF-08, R-DRF-09)
@@ -312,22 +347,28 @@ export function draftProblems(d: Draft, c: DraftContext): Problem[] {
   const recipients = e.recipients ?? []
   if (recipients.length > MAX_CARRY_RECIPIENTS)
     add('economics', 'recipients', 'Carry recipients', 'invalid', `There can be at most ${MAX_CARRY_RECIPIENTS} carry recipients.`)
-  if (carryValid && carry > 0 && recipients.length === 0) add('economics', 'recipients', 'Carry recipients', 'missing', 'Add who receives the carry.')
+  if (carryValid && carry > 0 && recipients.length === 0)
+    add('economics', 'recipients', 'Carry recipients', 'missing', 'Add who receives the carry.', ['economics.default_carry_bps'])
   let total = 0
   recipients.slice(0, MAX_CARRY_RECIPIENTS).forEach((r, i) => {
     const at = `recipients.${i}`
     const n = `Carry recipient ${i + 1}`
-    if (r.kind === 'person') {
-      text('economics', `${at}.first_name`, `${n} first name`, r.first_name, true)
-      text('economics', `${at}.last_name`, `${n} last name`, r.last_name, true)
-      email('economics', `${at}.email`, `${n} email`, r.email)
-    } else if (r.kind === 'company') {
-      text('economics', `${at}.trading_name`, `${n} trading name`, r.trading_name, true)
-      text('economics', `${at}.legal_name`, `${n} legal name`, r.legal_name, true)
-      text('economics', `${at}.registration_number`, `${n} registration number`, r.registration_number, true)
-      text('economics', `${at}.contact_name`, `${n} contact name`, r.contact_name, true)
-      email('economics', `${at}.contact_email`, `${n} contact email`, r.contact_email)
-    } else add('economics', `${at}.kind`, `${n} type`, 'missing', `${n} must be a person or a company.`)
+    // the fields asked for depend on the kind
+    if (r.kind === 'person')
+      within([`economics.${at}.kind`], () => {
+        text('economics', `${at}.first_name`, `${n} first name`, r.first_name, true)
+        text('economics', `${at}.last_name`, `${n} last name`, r.last_name, true)
+        email('economics', `${at}.email`, `${n} email`, r.email)
+      })
+    else if (r.kind === 'company')
+      within([`economics.${at}.kind`], () => {
+        text('economics', `${at}.trading_name`, `${n} trading name`, r.trading_name, true)
+        text('economics', `${at}.legal_name`, `${n} legal name`, r.legal_name, true)
+        text('economics', `${at}.registration_number`, `${n} registration number`, r.registration_number, true)
+        text('economics', `${at}.contact_name`, `${n} contact name`, r.contact_name, true)
+        email('economics', `${at}.contact_email`, `${n} contact email`, r.contact_email)
+      })
+    else add('economics', `${at}.kind`, `${n} type`, 'missing', `${n} must be a person or a company.`)
     if (!validBps(r.share_bps, 10_000) || r.share_bps === 0)
       add('economics', `${at}.share_bps`, `${n} share`, 'invalid', `${n} share must be more than 0% and at most 100%.`)
     else total += r.share_bps
@@ -351,6 +392,7 @@ export function draftProblems(d: Draft, c: DraftContext): Problem[] {
         'Who pays the platform fee',
         'invalid',
         'With investors paying, the platform fee would use up the whole SPV allocation, so this deal could never close. Raise the allocation or choose another payer.',
+        ['terms.allocation_minor'],
       )
   }
 
@@ -365,7 +407,9 @@ export function draftProblems(d: Draft, c: DraftContext): Problem[] {
       'Confirm the deal has board and shareholder approval and that pre-emption rights are dealt with.',
     )
   if (t.instrument === 'fund_units' && a.fund_mainly_unlisted !== true)
-    add('review', 'fund_mainly_unlisted', 'Fund investment confirmation', 'missing', 'Confirm the fund invests wholly or mainly in unlisted companies.')
+    add('review', 'fund_mainly_unlisted', 'Fund investment confirmation', 'missing', 'Confirm the fund invests wholly or mainly in unlisted companies.', [
+      'terms.instrument',
+    ])
   return out
 }
 
@@ -375,6 +419,31 @@ export const withEffectiveMinimum = (d: Draft, minor: string | null | undefined)
 
 /** The words a blocked submit shows (dealState `gaps`). */
 export const draftGaps = (p: readonly Problem[]): string[] => [...new Set(p.map((x) => x.label))]
+
+/** The value a problem is about: its section's object (the review section is the confirmations), then the field's path. */
+function valueAt(d: Draft, p: Problem): unknown {
+  return pathIn(p.section === 'review' ? d.attestations : d[p.section], p.field)
+}
+/** A value by its path from `from`; every way of being blank is null. */
+function pathIn(from: unknown, path: string): unknown {
+  let v = from
+  for (const k of path.split('.')) v = typeof v === 'object' && v !== null ? (v as Record<string, unknown>)[k] : undefined
+  return absent(v) ? null : v
+}
+
+/**
+ * R17: what a live change may not bring. A problem is new when the deal did not have it, or when the change touches a
+ * field it reads: a value that was already wrong stays allowed only while it, and what it is checked against, are left as
+ * they were (Codex r2 M10, r3 R11).
+ */
+export function addedGaps(was: { draft: Draft; problems: readonly Problem[] }, now: { draft: Draft; problems: readonly Problem[] }): string[] {
+  const before = new Set(was.problems.map((x) => x.label))
+  const differs = (a: unknown, b: unknown) => stableJson(a) !== stableJson(b)
+  // its own field, or any other the check read (Codex r3 R11): lowering the allocation under a minimum raise is a change to it
+  const touched = (p: Problem) =>
+    differs(valueAt(was.draft, p), valueAt(now.draft, p)) || (p.reads ?? []).some((r) => differs(pathIn(was.draft, r), pathIn(now.draft, r)))
+  return draftGaps(now.problems.filter((p) => !before.has(p.label) || touched(p)))
+}
 
 /** Which sections are finished, for the ticks in the wizard (§4.6). */
 export function sectionProgress(p: readonly Problem[]): Record<Section, boolean> {

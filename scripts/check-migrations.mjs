@@ -2,7 +2,7 @@
 // removed; a schema change is a new file. Files that exist only on this branch may still change (Codex E1 round 2, N4).
 // Usage: node scripts/check-migrations.mjs [base ref]; CI passes the pull request's base branch.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 
 const DIR = 'src/store/migrations'
 // CI: a pull request compares with its base branch, a push with the commit before the push (BASE_SHA; all zeros when
@@ -37,8 +37,14 @@ for (const f of released) {
   if (!existsSync(path)) bad.push(`${path} was removed`)
   else if (readFileSync(path, 'utf8') !== git('show', `${base}:${path}`)) bad.push(`${path} was changed`)
 }
+// A new file runs after every released one on both paths: a fresh install sorts all files by name, an upgrade applies only
+// the new ones. A new file named among the released ones (two branches each adding `006_…`) would run in a different order
+// on the two paths, so it is refused (D5 merge with main 2026-12-12: `006_d5` beside the released `006_demo`).
+const last = released.slice().sort().at(-1)
+const fresh = existsSync(DIR) ? readdirSync(DIR).filter((f) => f.endsWith('.sql') && !released.includes(f)) : []
+for (const f of fresh.sort()) if (last !== undefined && f <= last) bad.push(`${DIR}/${f} is new but sorts before or with the released ${last}: name it after it`)
 if (bad.length) {
-  console.error(`Released migrations must not change (compared with ${base}):\n  ${bad.join('\n  ')}\nAdd a new migration instead.`)
+  console.error(`Migrations only go forward (compared with ${base}):\n  ${bad.join('\n  ')}\nA released file never changes: add a new migration, named after every released one.`)
   process.exit(1)
 }
 console.log(`migrations: ${released.length} released file(s) unchanged (compared with ${base})`)

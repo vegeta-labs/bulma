@@ -1,6 +1,23 @@
 // D4 on screen: the lead's list from a pasted list to the panel, and a message to a group with approval (E2E-04).
-import { expect, test, type Browser } from '@playwright/test'
-import { addEntity, dealSetup, liveDeal, noSideScroll, person, readableInBothThemes, qualifyOnScreen, saved, section, sql, staff } from './helpers.ts'
+import { expect, test } from '@playwright/test'
+import {
+  addEntity,
+  approveKyc,
+  committedAndSigned,
+  dealSetup,
+  investor,
+  liveDeal,
+  noSideScroll,
+  onTheDeal,
+  passControllers,
+  person,
+  readableInBothThemes,
+  qualifyOnScreen,
+  saved,
+  section,
+  sql,
+  staff,
+} from './helpers.ts'
 
 test.beforeEach(dealSetup)
 test.afterEach(async () => {
@@ -16,13 +33,6 @@ async function lastMail(to: string) {
       [to],
     )
   )[0]!
-}
-
-/** Someone with an account, renamed so the list tells them apart. */
-async function investor(browser: Browser, who: string, name: string) {
-  const p = await person(browser, who)
-  await sql('UPDATE user_account SET name = $2 WHERE email = $1', [p.email, name])
-  return p
 }
 
 test('E2E-04 a lead pastes a list and invites it in one go; the panel shows status and who it waits on change; a group message, once approved, reaches someone who does not pass only as a sign-in notice', async ({
@@ -326,7 +336,7 @@ test('TC-OPS-02 / TC-AUD-03 on screen: the to-do list across deals with who is o
   }
 })
 
-test('E2E-08 the operator takes in one statement: one line is recorded, one goes to unallocated money and is assigned, and its to-do item goes; the overpayment is refunded: prepared, approved by a second person, sent and recorded', async ({
+test('E2E-08 the operator takes in one statement: one line is recorded, one goes to unallocated money and is assigned, and its to-do item goes; the overpayment is refunded: prepared, approved by a second person, sent and recorded to another account with no evidence, then checked by another reviewer (an admin is told who checks it, Codex r6 U7)', async ({
   browser,
 }) => {
   test.setTimeout(300_000)
@@ -443,16 +453,55 @@ test('E2E-08 the operator takes in one statement: one line is recorded, one goes
   await refund.getByRole('button', { name: 'Mark as sent' }).click()
   await expect(refund.getByTestId('refund-state')).toHaveText('Sent, to record')
   await refund.getByLabel(/^Amount actually sent/).fill('250.00')
+  // it went to another account, with no evidence: recorded, and kept to check (R-OPS-05, Codex r5 T1)
+  await refund.getByLabel(/^The money went to another account/).check()
+  await refund.getByLabel('Account holder').fill('Olga Ops')
+  await refund.getByLabel('Account', { exact: true }).fill('20-00-00 87654321')
   await refund.getByRole('button', { name: 'Record the refund' }).click()
-  await expect(mine).toHaveCount(0)
-  expect(
+  await expect(refund.getByTestId('refund-state')).toHaveText(/Recorded/)
+  await expect(refund).toContainText('To check: sent to another account with no evidence.')
+  await expect(refund).toContainText('You recorded it, so a reviewer other than you marks it checked.')
+  await expect(refund.getByRole('button', { name: 'Mark as checked' })).toHaveCount(0)
+  const row = async () =>
     (
-      await sql<{ state: string; actual: string; exceptions: string[] }>(
-        'SELECT r.state, r.actual_minor::text AS actual, r.exceptions FROM refund_payment r JOIN participation p ON p.id = r.participation_id JOIN user_account u ON u.id = p.user_id WHERE u.email = $1',
+      await sql<{ state: string; actual: string; exceptions: string[]; checked: boolean }>(
+        'SELECT r.state, r.actual_minor::text AS actual, r.exceptions, r.checked_at IS NOT NULL AS checked FROM refund_payment r JOIN participation p ON p.id = r.participation_id JOIN user_account u ON u.id = p.user_id WHERE u.email = $1',
         [olga.email],
       )
-    )[0],
-  ).toEqual({ state: 'recorded', actual: '25000', exceptions: [] })
+    )[0]
+  expect(await row()).toEqual({ state: 'recorded', actual: '25000', exceptions: ['account_differs'], checked: false })
+  // Codex r6 U7: an admin sees who checks it, and no form the route would refuse
+  await admin.page.reload()
+  await expect(theirs.getByTestId('refund')).toContainText('A reviewer other than the one who recorded it marks it checked.')
+  await expect(theirs.getByRole('button', { name: 'Mark as checked' })).toHaveCount(0)
+  // another reviewer checks it, with a note; then it has nothing left to do
+  const second = await staff(browser, 'second', ['reviewer'])
+  await second.page.goto('/ops/money')
+  const toCheck = second.page.getByTestId('refunds').getByTestId('money-row').filter({ hasText: 'Olga Ops' })
+  // Codex r8 W2: an older refund that names nobody (a direct write before Codex r7 V1) shows why, with no form the route refuses
+  const { id, by } = (
+    await sql<{ id: string; by: string }>(
+      'SELECT r.id, r.recorded_by AS by FROM refund_payment r JOIN participation p ON p.id = r.participation_id JOIN user_account u ON u.id = p.user_id WHERE u.email = $1',
+      [olga.email],
+    )
+  )[0]!
+  const recorder = async (who: string | null) =>
+    sql(
+      `DO $$ BEGIN ALTER TABLE refund_payment DISABLE TRIGGER USER; UPDATE refund_payment SET recorded_by = ${who ? `'${who}'` : 'NULL'} WHERE id = '${id}';
+         ALTER TABLE refund_payment ENABLE TRIGGER USER; END $$`,
+    )
+  await recorder(null)
+  await second.page.reload()
+  await expect(toCheck).toContainText(
+    'This refund does not say who recorded it, so no one can show they are someone else: it is not marked checked here and stays on this list.',
+  )
+  await expect(toCheck.getByRole('button', { name: 'Mark as checked' })).toHaveCount(0)
+  await recorder(by)
+  await second.page.reload()
+  await toCheck.getByLabel('What you checked').fill('Olga confirmed the second account by phone.')
+  await toCheck.getByRole('button', { name: 'Mark as checked' }).click()
+  await expect(toCheck).toHaveCount(0)
+  expect(await row()).toEqual({ state: 'recorded', actual: '25000', exceptions: ['account_differs'], checked: true })
   await p.getByRole('link', { name: 'Back to operations' }).click()
   await expect(refundItem).toHaveCount(0)
 
@@ -468,44 +517,6 @@ test('E2E-08 the operator takes in one statement: one line is recorded, one goes
 /** Someone through the invitation, qualified, with a checked entity, on the deal page and not yet committed. */
 /** The page catches up as it does when the investor comes back to it (focus), without a reload. */
 const caughtUp = (page: import('@playwright/test').Page) => page.evaluate(() => void window.dispatchEvent(new Event('focus')))
-
-async function onTheDeal(browser: Browser, lead: { page: import('@playwright/test').Page }, who: string, name: string, kycPassed = true) {
-  const inv = await investor(browser, who, name)
-  const first = lead.page.getByTestId('live-tools').getByTestId('link-row').first()
-  await first.getByRole('button', { name: 'Show link' }).click()
-  const url = new URL(await first.getByTestId('link-url').innerText(), 'http://127.0.0.1')
-  await inv.page.goto(`${url.pathname}${url.search}`)
-  await expect(inv.page.getByTestId('invite-page')).toBeVisible()
-  await qualifyOnScreen(inv.page)
-  await addEntity(inv.page, name)
-  if (kycPassed) await approveKyc(inv.email)
-  await inv.page.goto('/')
-  await inv.page.getByTestId('my-deals').getByRole('link', { name: 'Seedling Round' }).click()
-  return inv
-}
-
-const approveKyc = (email: string) =>
-  sql(
-    "INSERT INTO kyc_case (id, entity_id, entity_version, provider, status, decided_at, expires_on) SELECT gen_random_uuid(), e.id, e.current_version, 'manual', 'approved', now(), '2029-01-01' FROM legal_entity e JOIN user_account u ON u.id = e.owner_user WHERE u.email = $1",
-    [email],
-  )
-
-async function committedAndSigned(browser: Browser, lead: { page: import('@playwright/test').Page }, who: string, name: string, amount = '10,000') {
-  const inv = await onTheDeal(browser, lead, who, name)
-  const commit = inv.page.getByTestId('commit')
-  await commit.getByLabel(/^Amount/).fill(amount)
-  await commit.getByRole('button', { name: 'Show what I would pay' }).click()
-  await expect(commit.getByTestId('quote')).toBeVisible()
-  await commit.getByLabel('Who is investing').selectOption({ label: name })
-  await commit.getByRole('button', { name: /^Commit / }).click()
-  const card = inv.page.getByTestId('participation')
-  await card.getByRole('button', { name: 'Deal sheet' }).click()
-  await card.getByLabel(/I have read this document/).check()
-  await card.getByLabel('Type your full name to sign').fill(name)
-  await card.getByRole('button', { name: 'Sign', exact: true }).click()
-  await expect(inv.page.getByTestId('instructions')).toBeVisible()
-  return inv
-}
 
 test('E2E-07 the lead asks to cancel and sees the operator’s note on fees; another person confirms; whoever has paid has a refund to-do, everyone’s payment details are void and they are told not to pay', async ({
   browser,
@@ -649,8 +660,13 @@ test('TC-WDR-02 / R-CLS-00 on screen: the lead asks to close and a reviewer take
     [lead.email],
   )
   await lead.page.reload()
-  await expect(gaps).toHaveCount(0)
+  await expect(gaps).toContainText('The people who control the company have not passed identity checks.')
+  await expect(gaps).not.toContainText('The lead has not passed identity checks.')
+  await passControllers(dealId)
+  await lead.page.reload()
+  // the button first: the list of gaps is also absent while the page loads
   await expect(closing.getByRole('button', { name: 'Ask to close' })).toBeDisabled()
+  await expect(gaps).toHaveCount(0)
   await closing.getByRole('checkbox', { name: /I want to close/ }).check()
   await closing.getByRole('button', { name: 'Ask to close' }).click()
   // the answer first, then a fresh page: a reload straight after the click could cut the request off

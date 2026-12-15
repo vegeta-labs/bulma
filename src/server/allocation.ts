@@ -4,7 +4,7 @@
 import { capacityMode, proposalLapsed, relationshipEnd, type ProposalEnd } from '../lib/allocation.ts'
 import type { LinkFee } from '../lib/fees.ts'
 import { capacity, type Capacity } from '../lib/money.ts'
-import { appendAudit } from '../store/audit.ts'
+import { appendAudit, holdAuditLock } from '../store/audit.ts'
 import type { Keyring } from '../store/crypto.ts'
 import type { Tx } from '../store/db.ts'
 import { approvedSnapshot, logParticipation, type D3Deal, type Q } from './d3Core.ts'
@@ -135,20 +135,29 @@ export async function tellLeadsOfRoom(c: Q, mail: MailQueue, deal: Pick<D3Deal, 
  * runs while one is active, an investment is still held (`invested` > 0 with no end of holding), or an invitation to a deal
  * still taking commitments is open and was never committed on (§5.6 「邀请全部结束」 is the rule for those who never
  * committed; an invitation kept open after a part ended, as after a KYC rejection, follows the part's end).
+ * Codex r5 T8: the end is on its own row (`relationship_end`, 007), held before the facts are read: the account row is not
+ * touched, so a step holding a deal never waits here for someone holding the account; two ends of the same person's parts in
+ * two deals go one after the other, and the second reads the first's.
+ * Codex r6 U4: every caller writes the audit in the same transaction, some before the refresh and some after; the audit lock
+ * is taken here first, so the order is always audit lock, then relationship row, and two such steps for one person never wait
+ * on each other. Codex r7 V3: every account has its row from the start (007), so this only locks it and never touches the
+ * account itself.
  */
 export async function refreshRelationship(c: Q, userId: string, now: Date) {
+  await holdAuditLock(c)
+  const current = (await c.query<{ ended_at: Date | null }>('SELECT ended_at FROM relationship_end WHERE user_id = $1 FOR UPDATE', [userId])).rows[0]!.ended_at
   const f = (
-    await c.query<{ active: boolean; holding: boolean; invited: boolean; current: Date | null }>(
-      `SELECT EXISTS (SELECT 1 FROM participation WHERE user_id = $1 AND outcome = 'active') AS active,
-              EXISTS (SELECT 1 FROM participation WHERE user_id = $1 AND invested_minor > 0 AND holding_ended_at IS NULL) AS holding,
+    await c.query<{ active: boolean; holding: boolean; invited: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM participation WHERE user_id = $1 AND outcome = 'active' AND holding_ended_at IS NULL) AS active,
+              -- §5.6: held once the company is paid; a confirmed amount before that is still a running part (and goes with a cancellation)
+              EXISTS (SELECT 1 FROM participation p JOIN deal d ON d.id = p.deal_id
+                       WHERE p.user_id = $1 AND p.invested_minor > 0 AND p.holding_ended_at IS NULL AND d.state IN ('settled', 'closed')) AS holding,
               EXISTS (SELECT 1 FROM deal_invitation i JOIN deal d ON d.id = i.deal_id
                        WHERE i.user_id = $1 AND i.state = 'active' AND d.state IN ('live', 'closing_requested', 'closing')
-                         AND NOT EXISTS (SELECT 1 FROM participation p WHERE p.invitation_id = i.id)) AS invited,
-              (SELECT relationship_ended_at FROM user_account WHERE id = $1) AS current`,
+                         AND NOT EXISTS (SELECT 1 FROM participation p WHERE p.invitation_id = i.id)) AS invited`,
       [userId],
     )
   ).rows[0]!
-  const next = relationshipEnd({ active: f.active, holding: f.holding, invited: f.invited, current: f.current, now })
-  if ((next?.getTime() ?? null) !== (f.current?.getTime() ?? null))
-    await c.query('UPDATE user_account SET relationship_ended_at = $2 WHERE id = $1', [userId, next])
+  const next = relationshipEnd({ active: f.active, holding: f.holding, invited: f.invited, current, now })
+  if ((next?.getTime() ?? null) !== (current?.getTime() ?? null)) await c.query('UPDATE relationship_end SET ended_at = $2 WHERE user_id = $1', [userId, next])
 }

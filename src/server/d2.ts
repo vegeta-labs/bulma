@@ -27,6 +27,7 @@ import { tx, type Db, type Tx } from '../store/db.ts'
 import { sessionStillLive, type SessionUser } from './auth.ts'
 import { dealFiles, dealFolders, registerDealFiles } from './d2Files.ts'
 import { investeeForReview, investeeProgress, registerInvestee, syncInvesteeCheck, toLead, type Mail } from './d2Investee.ts'
+import { registerControllers } from './d5Controllers.ts'
 import type { MailQueue } from './outbox.ts'
 import { dealTeam, registerSyndicates } from './d2Syndicate.ts'
 import { adminTx, Refused, reviewerTx, type Ctx } from './requests.ts'
@@ -451,7 +452,7 @@ export function registerD2(app: FastifyInstance, d: D2Deps) {
     })
   }
 
-  async function contextFor(c: Q, deal: DealRow): Promise<DraftContext> {
+  async function contextFor(c: Q, deal: Pick<DealRow, 'id' | 'lead_user' | 'state' | 'fee_config_id' | 'bound_floor_minor'>): Promise<DraftContext> {
     const cfg = await dealConfig(c)
     const fee = await feeFor(c, deal)
     const syndicates = await c.query<{ id: string }>(
@@ -1108,12 +1109,12 @@ export function registerD2(app: FastifyInstance, d: D2Deps) {
     now,
     leadTx: leadTx as never,
     parseDraft: (b) => DraftBody.parse(b) as unknown as Draft,
-    gaps: async (c, deal, draft) => draftGaps(draftProblems(draft, await contextFor(c, { ...(deal as unknown as DealRow), draft }))),
+    problems: async (c, deal, draft) => draftProblems(draft, await contextFor(c, deal)),
     snapshotOf: (c, id, draft) => snapshotOf(c, id, draft),
     expand: (c, s) => expand(c, s) as Promise<Record<string, unknown>>,
     partiesOf: (c, deal) => partiesOf(c, deal),
   })
-  registerInvestee(app, {
+  const investeeDeps: Parameters<typeof registerInvestee>[1] = {
     db: d.db,
     k: d.k,
     now,
@@ -1131,7 +1132,10 @@ export function registerD2(app: FastifyInstance, d: D2Deps) {
       const deal = (await d.db.query<DealRow>('SELECT * FROM deal WHERE id = $1 AND deleted_at IS NULL', [id])).rows[0]
       return deal ? { parties: await partiesOf(d.db, deal), state: deal.state } : null
     },
-  })
+  }
+  registerInvestee(app, investeeDeps)
+  // decision R22: the company's controllers, checked for closing (D5)
+  registerControllers(app, investeeDeps)
 
   // the operator's settings for deals
   app.get('/api/deal-config', { config: { gate: 'canAdministerInstance' as const } }, async () => dealConfig(d.db))

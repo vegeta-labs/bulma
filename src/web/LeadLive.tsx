@@ -544,7 +544,8 @@ function InviteePolicy({ dealId }: { dealId: string }) {
 
 /** Once a deal has gone live it has a list of investors, figures and messages (D4). */
 const LAUNCHED = ['live', 'closing_requested', 'closing', 'settled', 'closed', 'cancelled', 'archived']
-const MESSAGES = ['live', 'closing_requested', 'closing']
+// after closing only company updates to the investors (R-COM-05); in `settled` nothing goes (the server's messageRefusal)
+const MESSAGES = ['live', 'closing_requested', 'closing', 'closed']
 
 /** Shown on the lead's deal page. The list can be prepared before launch; links and invitations only once live. */
 export function LiveDealTools({ dealId, state }: { dealId: string; state: string }) {
@@ -585,7 +586,7 @@ export function LiveDealTools({ dealId, state }: { dealId: string; state: string
       {MESSAGES.includes(state) && (
         <div id="deal-mail">
           <h3>Messages to investors</h3>
-          <DealMail dealId={dealId} single={single} onClearSingle={() => setSingle(null)} version={version} onChange={bump} />
+          <DealMail dealId={dealId} single={single} onClearSingle={() => setSingle(null)} version={version} onChange={bump} companyUpdate={state === 'closed'} />
         </div>
       )}
     </section>

@@ -1,4 +1,4 @@
-# Investor guide: from an invitation to payment instructions
+# Investor guide: from an invitation to your investment documents
 
 You can see a deal only if you were invited, and only after a few checks. The exact steps, warnings and wording come from the operator who runs the instance, so yours may differ a little from this page.
 
@@ -87,7 +87,8 @@ The page also says what to ask your bank for if a payment seems stuck. If you pa
 | **Funded · refund due** | More than the amount has been recorded. |
 | **Reconfirm terms** | The terms changed: agree or decline. |
 | **Confirm amount** | The lead proposed a new amount. |
-| **Removed** / **Withdrawn** / **Cancelled** | Your commitment has ended. |
+| **Invested** | The deal is closed and you are in it. Your final investment shows from the moment the final amounts are confirmed. |
+| **Removed** / **Withdrawn** / **Cancelled** / **Excluded at close** | Your commitment has ended. |
 | **Not approved** | The check on who you invest as was refused, so that commitment ended. Any money you paid is held while the operator deals with it. |
 
 ## When the terms change
@@ -111,16 +112,24 @@ There is no button to withdraw. Write to the lead.
 
 A deal can also be cancelled. Then every commitment ends and money received is refunded. A person at the operator sends refunds from the bank, normally to the account the money came from, and a second person approves each one. The app does not show a refund's progress.
 
+## When the deal closes
+
+Once the lead asks to close, nobody can commit any more. If you have not paid in full by then, or cannot go into the allocation yet (for example because your identity check has not passed), the lead decides for you: wait for your money, go ahead with what you have paid, or exclude you and refund what you paid. If you are excluded, you are emailed that your commitment has ended.
+
+The operator then works out the final amounts and the lead confirms them. From that moment no payment details for the deal are valid any more. If you still had some, you get a mail titled **Do not send money: the final amounts are set**. Your deal page shows **Your investment** with **Your final investment**. For equity, your shares and the share price appear once the company has been paid. Anything you paid that the allocation does not use is refunded, normally to the account it came from.
+
+**Your documents.** After the company is paid, the operator sends each investor their documents, and you get an email to sign in and download them. Under **Your investment** on the deal page, **Your documents** holds your **Investment certificate**, your **Signed deal sheet**, **The company's signed agreement** once the operator adds it, and your tax document. A tax document (for example an SEIS3 or EIS3 certificate) shows **not yet**, **expected on** a date, or a link once it has arrived, and you get an email when it arrives. **Download all your documents for this investment** gets them in one file. If one of the files cannot be read just then, it says which one and puts nothing together: try again later, or download each file on its own. This service is not a permanent store: download your documents and keep your own copy. They stay available to you even if your statement has since expired.
+
+The investment certificate and any tax document also appear on **Home** under **Your documents**.
+
+Once the deal is closed, the lead can send company updates. They reach only the people who hold an investment in the deal, and you read them under **Messages from leads** on **Home**.
+
 ## Mail you get
 
-In the sandbox no mail is sent. On a real instance you get short emails when something needs you or has happened: your commitment was recorded, money was received, your identity check passed or needs more, payment and reconfirmation reminders, a new message, a changed deal, or a proposed new amount. They hold no details of the deal: sign in to see them.
+In the sandbox no mail is sent. On a real instance you get short emails when something needs you or has happened: your commitment was recorded, money was received, your identity check passed or needs more, payment and reconfirmation reminders, a new message, a changed deal, a proposed new amount, your commitment ended or is back on, your investment documents are ready, or a tax document has arrived. They hold no details of the deal: sign in to see them.
 
 A mail whose title starts with **Do not send money** or **Do not pay** is urgent: do not pay with the details you have. Open **Payment details** again before you pay. **Your documents** on **Home** keeps your signed deal sheet and any payment details that are still valid.
 
 ## Complaints
 
 On **Home**, **Complaints** shows where a complaint can go. Click **Make a complaint**, write it and click **Send the complaint**. The page says by when it will be acknowledged.
-
-## Not available yet
-
-Closing a deal is not built yet.

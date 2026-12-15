@@ -1,6 +1,6 @@
 {
   "key": "uk-cobs-template",
-  "version": 2,
+  "version": 3,
   "regime": "uk-cobs",
   "author_note": {
     "as_of": "2026-11-06",
@@ -160,6 +160,7 @@
     "hours": 24
   },
   "incentive_attestation_required": true,
+  "show_price_before_close": false,
   "must_reconfirm_extra": [],
   "policy_defaults": {
     "per_link_terms": false,
@@ -425,6 +426,16 @@
       "sign": 5
     },
     "review_days": 2
+  },
+  "closing_tasks": {
+    "stages": {
+      "amounts": { "waiting_on": "lead", "working_days": 3 },
+      "company_papers": { "waiting_on": "company", "working_days": 10 },
+      "signing": { "waiting_on": "lead", "working_days": 5 },
+      "payout": { "waiting_on": "operator", "working_days": 3 },
+      "documents": { "waiting_on": "operator", "working_days": 5 }
+    },
+    "bank_account_working_days": 5
   },
   "biometric_consent_text_key": "biometric_consent"
 }

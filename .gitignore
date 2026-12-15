@@ -31,3 +31,6 @@ bulma-demo-sign-ins.txt
 /.demo-pack/
 # one demo step at a time (scripts/demo-export/lock.ts): the lock, and nothing else that starts with its name (Codex P r5 #4)
 /.demo.lock
+
+# macOS folder settings
+.DS_Store

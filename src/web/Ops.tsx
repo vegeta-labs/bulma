@@ -478,16 +478,19 @@ export function MoneyDeals() {
 /** R-CMP-02: an approver approves the deal sheet wording before investors get it. */
 export function TemplateApprovals() {
   const { data, reload } = useData<{
-    templates: Array<{ id: string; version: number; body: string; sha256: string; approved: boolean; is_placeholder: boolean }>
+    templates: Array<{ id: string; kind: string; version: number; body: string; sha256: string; approved: boolean; is_placeholder: boolean }>
   }>('/api/approvals/templates')
   const [name, setName] = useState('')
   const [frn, setFrn] = useState('')
   const { error, run } = useRun()
+  // the newest first within each kind: the deal sheet's, then the investment certificate's (R-CLS-05)
   const waiting = data?.templates.find((t) => !t.approved && !t.is_placeholder)
   if (!waiting) return null
   return (
     <section className="card" data-testid="template-approval">
-      <h2>Deal sheet wording, version {waiting.version}</h2>
+      <h2>
+        {waiting.kind === 'certificate' ? 'Investment certificate wording' : 'Deal sheet wording'}, version {waiting.version}
+      </h2>
       <p className="legal mono">{waiting.body}</p>
       <div className="row">
         <label>

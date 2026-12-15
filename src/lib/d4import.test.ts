@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { csvRows } from './csv.ts'
+import { importCommitments } from '@vegeta/deal-calc/csv'
 import {
   lineKeys,
   parseLedger,
   parseStatement,
+  plainRate,
   readDate,
   readMoney,
   reviewLedger,
@@ -305,24 +307,49 @@ describe('roster export for Goten (§5.7)', () => {
     reference: 'NW-7K2M9Q',
     dueMinor: 100000n,
     scheme: 'none',
-    terminal: false,
+    outcome: 'active',
+    fee: { kind: 'none' },
+    carryBps: 2000,
     refundedMinor: 0n,
-    onHandMinor: 0n,
     ...over,
   })
   const fixturePeople: RosterPerson[] = [
-    person({ participation: 'p-amelia', name: 'Amelia Hart', email: 'amelia@example.com', reference: 'NW-7K2M9Q', dueMinor: 1040000n, scheme: 'seis' }),
-    person({ participation: 'p-ben', name: '=HYPERLINK("x")', email: 'ben@example.com', reference: 'NW-AB3CD4', dueMinor: 500000n, scheme: 'eis' }),
-    person({ participation: 'p-chloe', name: "O'Neil, Chloe", email: 'chloe@example.com', reference: 'NW-QR5ST6', dueMinor: 2000000n, terminal: true }),
+    person({ participation: 'p-amelia', name: 'Amelia Hart', email: 'amelia@example.com', reference: 'NW-7K2M9Q', dueMinor: 1040000n, scheme: 'seis', fee: { kind: 'percent', bps: 400, mode: 'on_top' } }),
+    person({ participation: 'p-ben', name: '=HYPERLINK("x")', email: 'ben@example.com', reference: 'NW-AB3CD4', dueMinor: 500000n, scheme: 'eis', fee: { kind: 'fixed', minor: 25000n, mode: 'deducted' }, carryBps: 0 }),
+    person({ participation: 'p-chloe', name: "O'Neil, Chloe", email: 'chloe@example.com', reference: 'NW-QR5ST6', dueMinor: 2000000n, outcome: 'withdrawn', refundedMinor: 30000n }),
+    person({ participation: 'p-eve', name: 'Eve Out', email: 'eve@example.com', reference: 'NW-EV7EV8', dueMinor: 100000n, outcome: 'removed', carryBps: 10000 }),
     person({ participation: 'p-dan', name: 'Dan Never', email: 'dan@example.com', reference: null, dueMinor: null }),
   ]
 
-  it('TC-IO-01 the export is the fixture Goten imported with no error, and it reads back the same', () => {
+  it('TC-IO-01 / TC-IO-10 the export is the fixture Goten 0.9 imported with no error and no ignored column', () => {
     const r = rosterExport(fixturePeople, 'GBP', false)
-    expect(r.csv).toBe(fixture('roster.csv'))
+    expect(r.csv).toBe(fixture('roster-d5.csv'))
     const rows = csvRows(r.csv)
     expect(rows[0]!.join(',')).toBe(ROSTER_HEADER)
-    expect(rows.slice(1).map((x) => x[0])).toEqual(['p-amelia', 'p-ben', 'p-chloe'])
+    expect(rows.slice(1).map((x) => x[0])).toEqual(['p-amelia', 'p-ben', 'p-chloe', 'p-eve'])
+  })
+
+  it('TC-IO-10 decision K: Goten’s own CSV reader (the pinned engine package) takes the export with no error and no ignored column, and reads each person’s terms', () => {
+    const c = importCommitments(rosterExport(fixturePeople, 'GBP', false).csv, 'GBP')
+    if (!c.ok) throw new Error(JSON.stringify(c.errors))
+    expect(c.ignoredColumns).toEqual([])
+    expect(c.rows.map((x) => [x.id, x.cashDue, x.scheme, x.ownTerms, x.carryBps, x.refunded, x.refundOnly ?? null])).toEqual([
+      ['p-amelia', 1040000, 'SEIS', { mode: 'onTop', fee: { kind: 'percent', bps: 400 } }, 2000, 0, null],
+      ['p-ben', 500000, 'EIS', { mode: 'deducted', fee: { kind: 'fixed', amount: 25000 } }, 0, 0, null],
+      // no cash fee: written on_top with both blanks, which Goten reads as no fee, never as the deal's default terms
+      ['p-chloe', 2000000, 'none', { mode: 'onTop', fee: null }, 2000, 30000, 'withdrawn'],
+      ['p-eve', 100000, 'none', { mode: 'onTop', fee: null }, 10000, 0, 'closed'],
+    ])
+  })
+
+  it('TC-IO-01 a rate is whole bps from 0 to 10,000: fee and carry outside it are refused, never written', () => {
+    expect([0, 1, 400, 2000, 10_000].map(plainRate)).toEqual(['0.00', '0.01', '4.00', '20.00', '100.00'])
+    for (const bad of [-1, 10_001, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) expect(() => plainRate(bad), String(bad)).toThrow(RangeError)
+    const r = (o: Partial<RosterPerson>) => () => rosterExport([{ ...fixturePeople[0]!, ...o }], 'GBP', false)
+    expect(r({ carryBps: 10_001 })).toThrow(RangeError)
+    expect(r({ carryBps: -1 })).toThrow(RangeError)
+    expect(r({ fee: { kind: 'percent', bps: 10_001, mode: 'on_top' } })).toThrow(RangeError)
+    expect(r({ carryBps: 10_000 })).not.toThrow()
   })
 
   it('TC-IO-01 not exported once settled; before it, as usual', () => {
@@ -330,17 +357,38 @@ describe('roster export for Goten (§5.7)', () => {
     expect(rosterExport(fixturePeople, 'GBP', false).noReference).toEqual([])
   })
 
-  it('TC-IO-01 received £11,000, refund of £1,000 approved, D raised to £11,000: the export warns, Bulma short £1,000', () => {
-    const r = rosterExport([person({ dueMinor: 1_100_000n, onHandMinor: 1_000_000n, refundedMinor: 100_000n })], 'GBP', false)
-    expect(r.refundWarnings).toEqual([{ participation: 'p', refundedMinor: 100_000n, bulmaShortMinor: 100_000n, gotenShortMinor: 0n }])
-    expect(rosterExport([person({})], 'GBP', false).refundWarnings).toEqual([])
+  it('TC-IO-10 each person’s own terms in full: mode never empty (none is on_top), rate as a percentage, fixed fee as money, carry', () => {
+    const rows = csvRows(rosterExport(fixturePeople, 'GBP', false).csv)
+    const cols = ['own_fee_mode', 'own_fee_rate', 'own_fee_fixed', 'carry'].map((c) => rows[0]!.indexOf(c))
+    expect(rows.slice(1).map((x) => cols.map((i) => x[i]))).toEqual([
+      ['on_top', '4.00', '', '20.00'],
+      ['deducted', '', '250.00', '0.00'],
+      ['on_top', '', '', '20.00'],
+      ['on_top', '', '', '100.00'],
+    ])
+    const one = (o: Partial<RosterPerson>) => csvRows(rosterExport([person(o)], 'GBP', false).csv)[1]!
+    expect(one({ fee: { kind: 'percent', bps: 5, mode: 'deducted' }, carryBps: 1 }).slice(6, 10)).toEqual(['deducted', '0.05', '', '0.01'])
+    expect(one({ fee: { kind: 'percent', bps: 1250, mode: 'on_top' } })[7]).toBe('12.50')
+    expect(() => one({ carryBps: 10_001 })).toThrow()
+    expect(() => one({ carryBps: -1 })).toThrow()
+    expect(() => one({ carryBps: 1.5 })).toThrow()
+    expect(() => one({ refundedMinor: -1n })).toThrow()
+    expect(one({ carryBps: 10_000 })[9]).toBe('100.00')
   })
 
-  it('TC-IO-03 a terminal person with a reference carries refund_only; someone who never committed is not exported', () => {
+  it('TC-IO-06 received £11,000, £1,000 refunded or in flight, D £11,000: refunded £1,000; after the approval is undone, 0.00', () => {
+    const at = ROSTER_HEADER.split(',').indexOf('refunded')
+    expect(csvRows(rosterExport([person({ dueMinor: 1_100_000n, refundedMinor: 100_000n })], 'GBP', false).csv)[1]![at]).toBe('1000.00')
+    expect(csvRows(rosterExport([person({ dueMinor: 1_100_000n, refundedMinor: 0n })], 'GBP', false).csv)[1]![at]).toBe('0.00')
+  })
+
+  it('TC-IO-03 a terminal person with a reference carries refund_only (withdrawn, or closed for any other end); someone who never committed is not exported', () => {
     const rows = csvRows(rosterExport(fixturePeople, 'GBP', false).csv)
     const at = rows[0]!.indexOf('refund_only')
-    expect(rows.slice(1).map((x) => x[at])).toEqual(['', '', 'yes'])
+    expect(rows.slice(1).map((x) => x[at])).toEqual(['', '', 'withdrawn', 'closed'])
     expect(rows.some((x) => x[0] === 'p-dan')).toBe(false)
+    for (const outcome of ['rejected_kyc', 'excluded_at_close', 'deal_cancelled'] as const)
+      expect(csvRows(rosterExport([person({ outcome })], 'GBP', false).csv)[1]![at], outcome).toBe('closed')
   })
 
   it('TC-IO-03 committed with no reference issued: left out and named, since Goten needs one', () => {
@@ -349,6 +397,6 @@ describe('roster export for Goten (§5.7)', () => {
 
   it('TC-ADM-05 text cells that a spreadsheet would run get a guard; amounts never do', () => {
     const r = rosterExport([person({ name: '+1 call', email: '@x', participation: '-p', reference: 'NW-7K2M9Q', dueMinor: 5n })], 'GBP', false)
-    expect(r.csv.split('\r\n')[1]).toBe("'-p,'+1 call,'@x,NW-7K2M9Q,0.05,none,,GBP")
+    expect(r.csv.split('\r\n')[1]).toBe("'-p,'+1 call,'@x,NW-7K2M9Q,0.05,none,on_top,,,20.00,0.00,,GBP")
   })
 })

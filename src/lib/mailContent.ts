@@ -17,6 +17,7 @@ export const INVESTOR_ACTIONS = {
   assessment_retake: 'About your assessment',
   commitment_ended: 'Your commitment to this deal has ended',
   deal_cancelled: 'This deal has been cancelled',
+  commitment_restored: 'Your commitment to a deal is back on: sign in to see it',
   amount_proposed: 'A new amount has been proposed for your commitment',
   amount_unchanged: 'The proposed new amount has ended: your commitment is unchanged',
   waitlist_released: 'A place has opened for you in a deal',
@@ -24,6 +25,8 @@ export const INVESTOR_ACTIONS = {
   deal_updated: 'A deal you committed to has been updated: sign in to see what changed',
   reconfirm_needed: 'The terms of a deal you committed to have changed: please reconfirm',
   new_message: 'You have a new message about a deal: sign in to read it',
+  documents_ready: 'Your investment documents are ready: sign in to download them and keep your own copy',
+  tax_document_ready: 'A tax document for one of your investments has arrived: sign in to download it',
 } as const
 export type InvestorAction = keyof typeof INVESTOR_ACTIONS
 
@@ -60,6 +63,10 @@ export const URGENT = {
   void_terms_changed: {
     subject: 'Do not send money: your earlier payment instructions are no longer valid',
     line: 'The terms of this deal have changed and you are asked to reconfirm them, so the payment instructions issued before are no longer valid. Do not pay using them. Sign in to answer.',
+  },
+  void_final_confirmed: {
+    subject: 'Do not send money: the final amounts are set',
+    line: 'The final amounts for this deal have been confirmed, so the payment instructions you were given are no longer valid. Do not send any more money for it. Sign in to see your final amount.',
   },
   account_changed: {
     subject: 'Do not pay to the old account: the receiving account has changed',

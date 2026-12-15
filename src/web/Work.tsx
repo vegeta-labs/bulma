@@ -12,6 +12,8 @@ import { LeadPanel } from './LeadPanel.tsx'
 import { ChangeReviews } from './DealChange.tsx'
 import { DealDecisions } from './Life.tsx'
 import { GotenSection } from './Money.tsx'
+import { RefundBatches } from './Handoff.tsx'
+import { Holdings } from './AfterClose.tsx'
 
 interface WorkItem {
   key: string
@@ -56,8 +58,13 @@ const when = (d: string) => (d.length > 10 ? `${d.slice(0, 16).replace('T', ' ')
 const dealTitle = (d: { name: string | null; public_code: string }) => d.name ?? d.public_code
 
 /** Where an item is worked on: money items on the money page (a statement import opened there), the rest on the deal's page. */
-function workPage(i: WorkItem): string | null {
+/** The kinds a reviewer handles on the deal's review page (`/review/:id`), the only page that holds them. */
+const ON_REVIEW_PAGE: readonly string[] = ['deal_review', 'investee', 'closing', 'release_sheet', 'payout_exception']
+
+function workPage(i: WorkItem, reviewer: boolean): string | null {
   const key = parseWorkKey(i.key)
+  // only a reviewer can open the review page; for anyone else the item names the deal and nothing more
+  if (ON_REVIEW_PAGE.includes(i.kind)) return reviewer && i.deal_id ? `/review/${i.deal_id}` : null
   if (i.kind === 'statement_import' && key) return `/ops/money?import=${key.subject}`
   if (i.kind === 'unallocated' || i.kind === 'refund' || i.kind === 'payer_check' || (i.kind === 'hold' && i.person)) return '/ops/money'
   // decided on the deal's staff page (chunk 9d3a)
@@ -91,7 +98,7 @@ function Assign({ item, staff, onDone }: { item: WorkItem; staff: WorkData['staf
 }
 
 /** R-OPS-02: every open item across every deal, deadline first; filters by kind, deal and who is on it. */
-export function WorkList({ me, deals, version }: { me: string; deals: BoardDeal[]; version: number }) {
+export function WorkList({ me, reviewer, deals, version }: { me: string; reviewer: boolean; deals: BoardDeal[]; version: number }) {
   const [kind, setKind] = useState('')
   const [deal, setDeal] = useState('')
   const [assignee, setAssignee] = useState('')
@@ -163,7 +170,7 @@ export function WorkList({ me, deals, version }: { me: string; deals: BoardDeal[
                 <div className="panel-head">
                   <strong>{i.label}</strong>
                   {i.deadline && <span className="pill">due {when(i.deadline)}</span>}
-                  {workPage(i) && <Link to={workPage(i)!}>Open</Link>}
+                  {workPage(i, reviewer) && <Link to={workPage(i, reviewer)!}>Open</Link>}
                 </div>
                 <dl className="details">
                   {i.deal_id && (
@@ -354,7 +361,7 @@ export function ComplaintsSection({ onChange = () => undefined }: { onChange?: (
 }
 
 /** The operations page: the to-do list, the deal board and complaints. */
-export function OpsHome({ me }: { me: string }) {
+export function OpsHome({ me, reviewer }: { me: string; reviewer: boolean }) {
   const { data, error } = useData<{ deals: BoardDeal[] }>('/api/ops/deals')
   const [version, setVersion] = useState(0)
   return (
@@ -363,7 +370,7 @@ export function OpsHome({ me }: { me: string }) {
       <p className="card">
         <Link to="/ops/money">Money: bank statements, unassigned money, refunds and held money</Link>
       </p>
-      <WorkList me={me} deals={data?.deals ?? []} version={version} />
+      <WorkList me={me} reviewer={reviewer} deals={data?.deals ?? []} version={version} />
       <DealBoard deals={data?.deals ?? null} />
       <ComplaintsSection onChange={() => setVersion((v) => v + 1)} />
     </>
@@ -371,7 +378,7 @@ export function OpsHome({ me }: { me: string }) {
 }
 
 /** One deal for staff: its board row and every investor, read only, with each person's evidence pack. */
-export function OpsDeal({ id }: { id: string }) {
+export function OpsDeal({ id, admin, reviewer }: { id: string; admin: boolean; reviewer: boolean }) {
   const { data, reload } = useData<{ deals: BoardDeal[] }>('/api/ops/deals')
   const d = data?.deals.find((x) => x.id === id)
   return (
@@ -385,10 +392,18 @@ export function OpsDeal({ id }: { id: string }) {
           {d.public_code} · {d.state}
         </p>
       )}
+      {reviewer && (
+        <p data-testid="ops-review-page">
+          <Link to={`/review/${id}`}>Open the deal's review page</Link>{' '}
+          <span className="hint">The review, the company check, money received, closing, the payout to the company and the documents are there.</span>
+        </p>
+      )}
       <DealDecisions dealId={id} state={d?.state ?? null} currency={d?.currency ?? 'GBP'} onChange={() => void reload()} />
       <ChangeReviews dealId={id} onChange={() => void reload()} />
       <LeadPanel dealId={id} operator />
       <GotenSection dealId={id} />
+      <RefundBatches dealId={id} />
+      {admin && <Holdings dealId={id} state={d?.state ?? null} currency={d?.currency ?? 'GBP'} />}
     </section>
   )
 }

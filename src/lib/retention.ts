@@ -9,11 +9,46 @@ export const REMOVED_ADDRESS = 'removed@invalid'
 
 /**
  * §5.6: people without an account (the investee's contacts, carry recipients) and what was said in the deal go with the
- * deal, from the day it ended (cancelled, rejected; closed in D5). A legal hold on the deal stops it; no end, no clock.
+ * deal, from the day it ended (cancelled, rejected, closed). A legal hold on the deal stops it; no end, no clock.
  */
 export function dealRecordsDue(d: { endedAt: Date | null; hold: boolean }, relationshipYears: number, now: Date): boolean {
   if (d.hold || !d.endedAt) return false
   return addMonths(d.endedAt, relationshipYears * 12) <= now
+}
+
+/**
+ * §5.6: what the deal kept for its investors (what the lead wrote to them, the company's signed agreement) is theirs as much
+ * as the deal's, so it waits while anyone still holds an investment in it, as their certificates do; then the deal's period
+ * runs from the later of the deal's end and the last end of holding. A deal nobody invested in counts from its end.
+ */
+export function heldDealRecordsDue(
+  d: { endedAt: Date | null; hold: boolean; stillHeld: boolean; lastHoldingEnd: Date | null },
+  relationshipYears: number,
+  now: Date,
+): boolean {
+  if (d.stillHeld || !d.endedAt) return false
+  const from = d.lastHoldingEnd && d.lastHoldingEnd > d.endedAt ? d.lastHoldingEnd : d.endedAt
+  return dealRecordsDue({ endedAt: from, hold: d.hold }, relationshipYears, now)
+}
+
+/** A deal the lead can still change before review: not yet sent, or sent back with changes asked for. */
+const DRAFT_STATES = ['draft', 'changes_requested']
+
+/**
+ * §5.6: when a deal ended for the rows of the lead's list nobody answered: the day it ended (closed, cancelled, rejected),
+ * the day its draft was deleted, or, for a draft nobody changed, the day it had gone `draftIdleMonths` without a change.
+ * The earliest counts; null while none has happened yet or is coming.
+ */
+export function listEnd(d: { endedAt: Date | null; deletedAt: Date | null; state: string; updatedAt: Date }, draftIdleMonths: number): Date | null {
+  const idle = DRAFT_STATES.includes(d.state) ? addMonths(d.updatedAt, draftIdleMonths) : null
+  const all = [d.endedAt, d.deletedAt, idle].filter((x): x is Date => x !== null)
+  return all.length ? new Date(Math.min(...all.map((x) => x.getTime()))) : null
+}
+
+/** §5.6: those rows have no relationship behind them and go `unansweredDays` after the deal's end; a legal hold on the deal stops it. */
+export function unansweredRowsDue(end: Date | null, hold: boolean, unansweredDays: number, now: Date): boolean {
+  if (hold || !end) return false
+  return end.getTime() + unansweredDays * 86_400_000 <= now.getTime()
 }
 
 /**
@@ -49,4 +84,24 @@ export function withoutPeople(d: Draft): Draft {
       recipients: d.economics.recipients.map((r) => Object.fromEntries(Object.entries(r).filter(([k]) => !(PERSON_KEYS as readonly string[]).includes(k)))),
     }
   return out
+}
+
+/**
+ * The hand-off request (tech design §8.1) names each person in `bookkeeping.participants` for Goten's bookkeeping; that part
+ * is outside the projection hash. A person at the end of retention keeps their id there, their name becomes `REMOVED` and
+ * their address goes; the projection is untouched, so the stored file still checks against its hash. Written back as built.
+ * Also returns the names taken out: the words saying why a confirmation lapsed name people the same way.
+ */
+export function withoutHandoffPeople(payload: string, ids: ReadonlySet<string>): { payload: string; names: string[] } {
+  const request = JSON.parse(payload) as { bookkeeping?: { participants?: Array<Record<string, unknown>> } }
+  const people = request.bookkeeping?.participants
+  if (!Array.isArray(people) || !people.some((b) => ids.has(String(b.id)))) return { payload, names: [] }
+  const names = new Set<string>()
+  request.bookkeeping!.participants = people.map((b) => {
+    if (!ids.has(String(b.id))) return b
+    if (typeof b.name === 'string' && b.name !== REMOVED) names.add(b.name)
+    const { email: _e, ...rest } = b
+    return { ...rest, name: REMOVED }
+  })
+  return { payload: JSON.stringify(request, null, 2) + '\n', names: [...names] }
 }

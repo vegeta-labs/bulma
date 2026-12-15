@@ -76,8 +76,12 @@ export interface StatusFacts {
     held: bigint
     /** D, the amount to pay. */
     due: bigint
-    /** Final investment once the deal is closed; null before. */
+    /** The final investment confirmed (R-CLS-04); null before, or once the confirmation ends. */
     invested: bigint | null
+    /** C-FEE-4 「确认最终金额之后」: the cash that confirmed allocation uses; null with `invested`. */
+    consumed: bigint | null
+    /** §5.2: Invested only once the deal is `closed`. */
+    dealClosed: boolean
     identityReview: boolean
   } | null
 }
@@ -109,8 +113,10 @@ export function stepsAfterCommit(p: Pick<RegimePack, 'steps'>): Step[] {
 function payStatus(p: NonNullable<StatusFacts['participation']>): Status {
   // a negative N reads as nothing held underneath the overlay (§5.2): each test below treats it as 0
   const n = p.held
-  if (n > p.due) return 'refund_due'
-  if (n === p.due && n > 0n) return 'funded'
+  // C-FEE-4: once the final amounts are confirmed, N is set against the cash the allocation uses, not D
+  const owed = p.invested !== null && p.consumed !== null ? p.consumed : p.due
+  if (n > owed) return 'refund_due'
+  if (n === owed && n > 0n) return 'funded'
   if (n > 0n) return 'part_paid'
   return p.transferMarked ? 'payment_sent' : 'to_pay'
 }
@@ -125,7 +131,7 @@ export function deriveStatus(f: StatusFacts, p: Pick<RegimePack, 'steps'>): { st
     if (part.identityReview) overlays.push('identity_review')
     if (part.outcome === 'active' && part.reconfirmPending && part.reconfirmLapsed) overlays.push('no_response')
     if (part.outcome !== 'active') return { status: TERMINAL[part.outcome], overlays }
-    if (part.invested !== null && part.invested > 0n) return { status: 'invested', overlays }
+    if (part.dealClosed === true && part.invested !== null && part.invested > 0n) return { status: 'invested', overlays }
     const done: Record<Step, boolean> = {
       kyc: part.kycPassed,
       reconfirm: !part.reconfirmPending,

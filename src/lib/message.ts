@@ -6,6 +6,7 @@ import {
   type AnyDealState,
   canContinueOwnParticipation,
   canReceivePromotion,
+  canReceiveCompanyUpdate,
   type DealGateFacts,
   type OwnParticipationFacts,
   type PersonGateFacts,
@@ -42,12 +43,18 @@ export interface SendFactsForLead {
   bulk: boolean
   /** R-CMP-03: the operator's switch for promotional bulk mail. */
   bulkAllowed: boolean
+  /** R-COM-05: a company update to the investors, the only message once the deal is closed. */
+  companyUpdate?: boolean
 }
 
 /** Why the lead cannot write or send this message now; null when they can. The same words for the route and the row action. */
 export function messageRefusal(f: SendFactsForLead): string | null {
   if (!f.isLead) return 'Only the lead or a co-lead can do this.'
-  if (!MESSAGE_STATES.includes(f.state)) return 'Messages can be sent only while the deal is live or closing.'
+  // §5.1, R-ADM-13 (PRD v0.35): after closing only the investors are written to, and only with a company update
+  if (f.companyUpdate === true) {
+    if (f.state !== 'closed') return 'Company updates can be sent only once the deal is closed.'
+  } else if (!MESSAGE_STATES.includes(f.state))
+    return f.state === 'closed' ? 'After closing, write a company update to the investors instead.' : 'Messages can be sent only while the deal is live or closing.'
   if (f.held) return 'The operator has paused this deal.'
   if (f.bulk && !f.bulkAllowed) return 'The operator has turned off messages to many investors at once.'
   return null
@@ -60,6 +67,10 @@ export interface RecipientFacts {
   person: PersonGateFacts
   /** The person has a commitment on this deal that has not ended. */
   activeCommitment: boolean
+  /** The person's final investment in this deal, summed over their entities; null when they hold none. */
+  invested?: bigint | null
+  /** The message is a company update (R-COM-05); every other kind is a lead's message under R-COM-04. */
+  companyUpdate?: boolean
   deal: DealGateFacts
 }
 
@@ -81,10 +92,14 @@ const ACTIVE: OwnParticipationFacts = {
  * R-COM-04, §5.5: the message itself to someone who may see promotional content of this deal today: someone deciding
  * (canReceivePromotion) or someone who committed (canContinueOwnParticipation). Someone still taking part who does not pass
  * today (a lapsed statement) gets a sign-in notice with no content; whoever has no part in the deal any more gets nothing.
+ * A company update is canReceiveCompanyUpdate alone: the investors get it once the deal is closed, a lapsed statement does
+ * not matter. A lead's message keeps its own rule after the deal closes, so its text never opens to someone who got a notice.
  */
 export function deliveryFor(f: RecipientFacts): Delivery {
   if (!f.reachable) return { kind: 'excluded', reason: 'no_account' }
   if (activeHold(f.deal.holds)) return { kind: 'excluded', reason: 'held' }
+  // R-COM-05: a company update goes to whoever invested in the closed deal, and to nobody else (PRD v0.35)
+  if (f.companyUpdate) return canReceiveCompanyUpdate(f.invested ?? null, f.deal) ? { kind: 'message' } : { kind: 'excluded', reason: 'ended' }
   if (canReceivePromotion(f.person, f.deal) || (f.activeCommitment && canContinueOwnParticipation(f.person, ACTIVE, f.deal))) return { kind: 'message' }
   if ((f.person.invitationActive || f.activeCommitment) && MESSAGE_STATES.includes(f.deal.state)) return { kind: 'notice' }
   return { kind: 'excluded', reason: 'ended' }

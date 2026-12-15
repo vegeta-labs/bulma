@@ -44,6 +44,8 @@ const part = (over: Partial<NonNullable<StatusFacts['participation']>> = {}): No
   held: 0n,
   due: 1_100_000n,
   invested: null,
+  consumed: null,
+  dealClosed: false,
   identityReview: false,
   ...over,
 })
@@ -78,7 +80,22 @@ describe('§5.2 investor status', () => {
     expect(deriveStatus(facts(part({ held: 500n, transferMarked: true })), FPO).status).toBe('part_paid')
     expect(deriveStatus(facts(part({ held: 1_100_000n })), FPO).status).toBe('funded')
     expect(deriveStatus(facts(part({ held: 1_100_001n })), FPO).status).toBe('refund_due')
-    expect(deriveStatus(facts(part({ held: 1_100_000n, invested: 1_000_000n })), FPO).status).toBe('invested')
+    expect(deriveStatus(facts(part({ held: 1_100_000n, invested: 1_000_000n, consumed: 1_100_000n, dealClosed: true })), FPO).status).toBe('invested')
+  })
+  it('TC-STAT-01 Invested only once the deal is closed; from confirming until then N is set against the cash the allocation uses (C-FEE-4)', () => {
+    const confirmed = { invested: 1_000_000n, consumed: 1_100_000n }
+    expect(deriveStatus(facts(part({ held: 1_100_000n, ...confirmed })), FPO).status).toBe('funded')
+    expect(deriveStatus(facts(part({ held: 1_100_000n, ...confirmed, dealClosed: true })), FPO).status).toBe('invested')
+    // a part-payer going ahead with £5,000 of £11,000: nothing more to pay once confirmed, never "part paid"
+    expect(deriveStatus(facts(part({ held: 500_000n, invested: 450_000n, consumed: 500_000n })), FPO).status).toBe('funded')
+    expect(deriveStatus(facts(part({ held: 500_000n })), FPO).status).toBe('part_paid')
+    // the rounding left over, or money arriving late, is a refund due
+    expect(deriveStatus(facts(part({ held: 1_100_001n, ...confirmed })), FPO).status).toBe('refund_due')
+    expect(deriveStatus(facts(part({ held: 1_100_000n, invested: 1_000_000n, consumed: 1_099_999n })), FPO).status).toBe('refund_due')
+    // with no confirmation (or once it ends) D counts again, closed or not
+    expect(deriveStatus(facts(part({ held: 1_100_000n, consumed: 1n })), FPO).status).toBe('funded')
+    expect(deriveStatus(facts(part({ held: 1_100_000n, dealClosed: true })), FPO).status).toBe('funded')
+    expect(deriveStatus(facts(part({ held: 1_100_000n, invested: 0n, consumed: 0n, dealClosed: true })), FPO).status).toBe('refund_due')
   })
   it('TC-STAT-01 £11,000 in, £1,000 back, then D raised to £11,000: part paid, £1,000 short', () => {
     expect(deriveStatus(facts(part({ held: 1_000_000n, due: 1_100_000n })), FPO).status).toBe('part_paid')
@@ -106,6 +123,8 @@ describe('§5.2 investor status', () => {
             held: BigInt(randomInt(-3, 4)),
             due: BigInt(randomInt(1, 4)),
             invested: b() ? null : BigInt(randomInt(0, 3)),
+            consumed: b() ? null : BigInt(randomInt(0, 4)),
+            dealClosed: b(),
             identityReview: b(),
           })
         : null

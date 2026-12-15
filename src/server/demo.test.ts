@@ -472,14 +472,16 @@ describe('demo seed', () => {
     }
   }, 120_000)
 
+  const MICROS = (t: string) => `(extract(epoch FROM ${t}) * 1000000)::numeric(20, 0)::text`
   it("TC-DEMO-09 the seed walks each investor to their stop alone, longest in their step first: nothing later moves an earlier one's days", async () => {
     await clearRuns()
-    const walked: Array<{ name: string; at: Date }> = []
+    // times compared in microseconds, as the database keeps them: a Date keeps milliseconds, and two moments in one millisecond read as equal
+    const walked: Array<{ name: string; at: bigint }> = []
     const s = await seedDemo(app, t.app, t.keyring, {
       by: admin,
       via: 'button',
       beforeInvestor: async (x) => {
-        walked.push({ name: x.name, at: (await one<{ at: Date }>('SELECT clock_timestamp() AS at')).at })
+        walked.push({ name: x.name, at: BigInt((await one<{ at: string }>(`SELECT ${MICROS('clock_timestamp()')} AS at`)).at) })
         // as the export's clock moved by a day does: every session of the run has ended and the reviewer's code is a new one
         await t.owner.query('UPDATE app_session SET expires_at = clock_timestamp() WHERE user_id IN (SELECT id FROM user_account WHERE demo_run IS NOT NULL)')
         await t.owner.query('UPDATE user_account SET mfa_last_step = NULL WHERE demo_run IS NOT NULL')
@@ -488,17 +490,19 @@ describe('demo seed', () => {
     expect((await runs()).at(-1)).toMatchObject({ id: s.runId, state: 'added', failure: null })
     expect(walked.map((w) => w.name)).toEqual(['Yamcha', 'Tien', 'Krillin', 'Son Goku'])
     const since = async (name: string) =>
-      (
-        await one<{ since: Date }>(`${PART_SINCE.replace('WHERE p.id = $1', 'JOIN user_account u ON u.id = p.user_id WHERE p.deal_id = $1 AND u.name = $2')}`, [
-          s.deals.live,
-          name,
-        ])
-      ).since
+      BigInt(
+        (
+          await one<{ since: string }>(
+            `SELECT ${MICROS('since')} AS since FROM (${PART_SINCE.replace('WHERE p.id = $1', 'JOIN user_account u ON u.id = p.user_id WHERE p.deal_id = $1 AND u.name = $2')}) x`,
+            [s.deals.live, name],
+          )
+        ).since,
+      )
     // each one's last change is inside their own walk: after it started and before the next one's
     for (const [i, w] of walked.entries()) {
       const at = await since(w.name)
-      expect(at.getTime()).toBeGreaterThanOrEqual(w.at.getTime())
-      if (walked[i + 1]) expect(at.getTime()).toBeLessThan(walked[i + 1]!.at.getTime())
+      expect(at >= w.at, `${w.name}'s last change is not before their walk`).toBe(true)
+      if (walked[i + 1]) expect(at < walked[i + 1]!.at, `${w.name}'s last change is not before ${walked[i + 1]!.name}'s walk`).toBe(true)
     }
     // the lead's list keeps the scenario's order: they came in through the link in that order before anyone was walked
     const came = (

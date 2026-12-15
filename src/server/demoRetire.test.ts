@@ -1,5 +1,6 @@
 // R-DEMO-06 (plan 05 §4.5): approving the switch to the real mode retires the demo deal in the same transaction. Its own
 // database and a server with a payment details file, so the switch goes through the real request and approval routes.
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -90,6 +91,120 @@ function finalPack(): RegimePack {
   }
 }
 
+/**
+ * A demo deal taken into closing and past it, as the owner writes it: one record in each D5 table and one file of each D5
+ * kind (the seed stops before closing). Returns each record's table and id, the files, and the tax documents.
+ */
+async function d5Records(deal: string, by: string, second: string) {
+  const q = (sql: string, args: unknown[]) => t.owner.query(sql, args)
+  const id = () => randomUUID()
+  const sha = (n: number) => `sha256:${String(n).repeat(64)}`
+  const part = (await one<{ id: string }>('SELECT id FROM participation WHERE deal_id = $1 ORDER BY created_at, id LIMIT 1', [deal])).id
+  const investee = (await one<{ id: string }>('SELECT id FROM investee WHERE deal_id = $1', [deal])).id
+  /** table, key column, key */
+  const rows: Array<[string, string, string]> = []
+  const add = async (tbl: string, sql: string, args: unknown[]) => {
+    await q(sql, args)
+    rows.push([tbl, 'id', String(args[0])])
+    return String(args[0])
+  }
+  const controller = await add(
+    'investee_controller',
+    "INSERT INTO investee_controller (id, investee_id, name, email, kind, ownership_bps, added_by) VALUES ($1, $2, 'Korin Tower', 'korin@tower.demo.invalid', 'owner', 3000, $3)",
+    [id(), investee, by],
+  )
+  await q('INSERT INTO controller_list_review (investee_id, list_sha256, confirmed_by) VALUES ($1, $2, $3)', [investee, 'a'.repeat(64), by])
+  rows.push(['controller_list_review', 'investee_id', investee])
+  await add('closing_decision', "INSERT INTO closing_decision (id, deal_id, participation_id, decision, decided_by) VALUES ($1, $2, $3, 'wait', $4)", [
+    id(),
+    deal,
+    part,
+    by,
+  ])
+  const list = await add('closing_task_list', "INSERT INTO closing_task_list (id, deal_id, started_by, bank_due_at) VALUES ($1, $2, $3, now() + interval '5 days')", [
+    id(),
+    deal,
+    by,
+  ])
+  await add('closing_task', "INSERT INTO closing_task (id, list_id, stage, position, waiting_on, working_days) VALUES ($1, $2, 'amounts', 1, 'lead', 5)", [id(), list])
+  const bank = await add(
+    'investee_bank_account',
+    `INSERT INTO investee_bank_account (id, deal_id, version, holder, account_fields, given_by) VALUES ($1, $2, 1, 'Kame House Ltd', '{"sort_code":"11-22-33"}', $3)`,
+    [id(), deal, by],
+  )
+  const handoff = await add(
+    'allocation_handoff',
+    "INSERT INTO allocation_handoff (id, deal_id, format_version, payload, input_sha256, engine_version, created_by) VALUES ($1, $2, 'goten.allocation-request/1', '{}', $3, 'test', $4)",
+    [`ho_${randomUUID()}`, deal, sha(1), by],
+  )
+  const snapshot = await add(
+    'closing_snapshot',
+    "INSERT INTO closing_snapshot (id, deal_id, handoff_id, projection_sha256, inputs_sha256, inputs, allocation, engine_version, confirmed_by) VALUES ($1, $2, $3, $4, $4, '{}', '{}', 'test', $5)",
+    [id(), deal, handoff, sha(2), by],
+  )
+  await add('refund_batch', "INSERT INTO refund_batch (id, deal_id, state, prepared_by) VALUES ($1, $2, 'prepared', $3)", [id(), deal, by])
+  await add(
+    'release_sheet',
+    `INSERT INTO release_sheet (id, deal_id, snapshot_id, snapshot_inputs_sha256, bank_account_id, bank_version, payee, account_fields, amount_minor, currency, deal_name,
+       confirmed_by, confirmed_at, unpaired_manual, prepared_by) VALUES ($1, $2, $3, $4, $5, 1, 'Kame House Ltd', '{}', 100, 'GBP', 'Senzu', $6, now(), 0, $6)`,
+    [id(), deal, snapshot, sha(2), bank, by],
+  )
+  const paid = await add(
+    'disbursement',
+    `INSERT INTO disbursement (id, deal_id, from_state, paid_on, amount_minor, currency, evidence, recorded_by, exception, exception_reasons, submission_id, submission_sha256)
+       VALUES ($1, $2, 'closing', '2026-11-10', 100, 'GBP', 'Bank', $3, 'open', '{other}', $4, $5)`,
+    [id(), deal, by, id(), `hmac1:${'b'.repeat(64)}`],
+  )
+  await add(
+    'payout_return',
+    "INSERT INTO payout_return (id, disbursement_id, deal_id, amount_minor, returned_on, evidence, reason, recorded_by, submission_id, submission_sha256) VALUES ($1, $2, $3, 1, '2026-11-10', 'Bank', 'Back', $4, $5, $6)",
+    [id(), paid, deal, second, id(), `hmac1:${'c'.repeat(64)}`],
+  )
+  await add(
+    'participation_restore',
+    "INSERT INTO participation_restore (id, participation_id, deal_id, snapshot_id, ended_at, reason) VALUES ($1, $2, $3, $4, now(), 'Testing.')",
+    [id(), part, deal, snapshot],
+  )
+  let template = (await t.owner.query<{ id: string }>('SELECT id FROM document_template LIMIT 1')).rows[0]?.id
+  if (!template) {
+    template = id()
+    await q("INSERT INTO document_template (id, kind, version, body, is_placeholder, sha256) VALUES ($1, 'deal_sheet', 99, 'Sheet', true, 'x')", [template])
+  }
+  await add(
+    'certificate',
+    "INSERT INTO certificate (id, participation_id, deal_id, snapshot_id, template_id, body, body_sha256, issued_on, issued_by) VALUES ($1, $2, $3, $4, $5, 'Senzu certificate', $6, '2026-11-10', $7)",
+    [id(), part, deal, snapshot, template, 'd'.repeat(64), by],
+  )
+  // the three D5 kinds of file, each owned as its route writes it
+  const files: Array<{ id: string; storage_key: string }> = []
+  for (const [scope, owner] of [
+    ['controller_kyc', controller],
+    ['tax_document', part],
+    ['signed_agreement', deal],
+  ]) {
+    const f = { id: id(), storage_key: `d5-demo-${randomUUID()}` }
+    await q(
+      `INSERT INTO stored_file (id, scope, owner_id, requirement, display_name, content_type, sha256, size_bytes, scan_status, storage_key, key_id, wrapped_key, uploaded_by)
+       VALUES ($1, $2, $3, $2, 'Senzu.pdf', 'application/pdf', 'e', 1, 'clean', $4, 'k', '\\x00', $5)`,
+      [f.id, scope, owner, f.storage_key, scope === 'controller_kyc' ? null : by],
+    )
+    await app.sandboxStorage.put(f.storage_key, Buffer.from('%PDF-1.4 Senzu'))
+    files.push(f)
+  }
+  // a tax document that names its file, and one still expected
+  const ready = await add(
+    'tax_document',
+    "INSERT INTO tax_document (id, participation_id, deal_id, kind, status, file_id, set_by) VALUES ($1, $2, $3, 'eis3', 'ready', $4, $5)",
+    [id(), part, deal, files[1]!.id, by],
+  )
+  const expected = await add(
+    'tax_document',
+    "INSERT INTO tax_document (id, participation_id, deal_id, kind, status, expected_on, set_by) VALUES ($1, $2, $3, 'eis3', 'expected', '2027-04-01', $4)",
+    [id(), part, deal, by],
+  )
+  return { rows, files, ready, expected }
+}
+
 beforeAll(async () => {
   t = await createTestDb()
   const dir = mkdtempSync(join(tmpdir(), 'bulma-demo-pay-'))
@@ -116,6 +231,8 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
     const run = s.runId
     const lead = await signedIn(s.accounts.lead.email, s.accounts.lead.password)
     expect((await send('GET', '/api/session', lead)).statusCode).toBe(200)
+    // the demo deal taken into closing and past it (the seed stops before), with D5's files
+    const d5 = await d5Records(s.deals.live, first.id, reviewer.id)
 
     // what the demo made, read as the owner before the switch: every id a route might be handed
     const demoUsers = await ids('SELECT id FROM user_account WHERE demo_run = $1', [run])
@@ -150,6 +267,8 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
       ...(await ids(`SELECT id FROM kyc_case WHERE entity_id IN (${E})`, [run])),
       ...(await ids(`SELECT id FROM entity_party WHERE entity_id IN (${E})`, [run])),
       ...(await ids(`SELECT id::text FROM doc_folder WHERE deal_id IN (${D})`, [run])),
+      ...d5.rows.map((r) => r[2]),
+      ...d5.files.map((f) => f.id),
     ]
     const codes = (await t.owner.query<{ c: string }>(`SELECT public_code AS c FROM deal WHERE demo_run = $1 AND public_code IS NOT NULL`, [run])).rows.map(
       (r) => r.c,
@@ -282,6 +401,13 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
       String(files.length),
     )
     for (const f of files) expect(await app.sandboxStorage.get(f.storage_key)).toBeNull()
+    // D5's files too; the tax document that named one went with it, the one still expected stays (found merging main into D5, 2026-12-12)
+    expect((await one<{ n: string }>('SELECT count(*) AS n FROM stored_file WHERE id = ANY($1::uuid[])', [d5.files.map((f) => f.id)])).n).toBe('0')
+    expect(
+      (await one<{ n: string }>('SELECT count(*) AS n FROM file_deletion WHERE storage_key = ANY($1::text[])', [d5.files.map((f) => f.storage_key)])).n,
+    ).toBe('3')
+    expect((await one<{ n: string }>('SELECT count(*) AS n FROM tax_document WHERE id = $1', [d5.ready])).n).toBe('0')
+    for (const f of d5.files) expect(await app.sandboxStorage.get(f.storage_key)).toBeNull()
 
     // kept: the fictional rows (seen by the owner), the chain, and one "demo data cleared"; the app's own role sees none of it
     expect(await ids(D, [run])).toHaveLength(deals.length)
@@ -304,6 +430,30 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
       t.app.query('INSERT INTO syndicate_member (syndicate_id, user_id, role) VALUES ($1, $2, $3)', [syndicate, reviewer.id, 'deal_member']),
     ).rejects.toThrow('demo and ordinary records stay apart')
 
+    // D5's records: one in each of its tables, none seen by the app's role, kept for the owner (but the tax document above)
+    expect(new Set(d5.rows.map((r) => r[0])).size).toBe(15)
+    for (const [tbl, col, key] of d5.rows) {
+      const n = async (db: typeof t.app) => (await db.query(`SELECT 1 FROM ${tbl} WHERE ${col} = $1`, [key])).rowCount
+      expect([tbl, await n(t.app)]).toEqual([tbl, 0])
+      if (key !== d5.ready) expect([tbl, await n(t.owner)]).toEqual([tbl, 1])
+    }
+    // the whole class: every table holding a parent's id is hidden the same way, but these (each judged before D5): the
+    // chain, kept on purpose; the accounts, ended above; mail, whose queued demo mail is never sent; an import's lines, read
+    // through their hidden import
+    const unhidden = await t.owner.query<{ table_name: string }>(
+      `SELECT DISTINCT c.table_name FROM information_schema.columns c JOIN information_schema.tables b ON b.table_schema = c.table_schema AND b.table_name = c.table_name
+       WHERE c.table_schema = 'public' AND b.table_type = 'BASE TABLE'
+         AND c.column_name IN ('deal_id', 'participation_id', 'entity_id', 'investee_id', 'syndicate_id', 'list_id', 'owner_user', 'demo_run')
+         AND NOT EXISTS (SELECT 1 FROM pg_policies p WHERE p.tablename = c.table_name AND p.policyname = 'demo_retired_hidden') ORDER BY 1`,
+    )
+    expect(unhidden.rows.map((r) => r.table_name)).toEqual(['audit', 'goten_import_row', 'notification_outbox', 'user_account'])
+    // and every kind of file the database allows is one the switch removes: a new kind must be added there too (fresh review 2026-12-12)
+    const kinds = (
+      await one<{ def: string }>("SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'stored_file_scope_check'")
+    ).def.match(/'[a-z_]+'/g)!
+    const remover = (await one<{ def: string }>("SELECT pg_get_functiondef('demo_remove_files'::regproc) AS def")).def
+    expect(kinds.length).toBe(7)
+    for (const k of kinds) expect([k, remover.includes(k)]).toEqual([k, true])
     // the tables hanging off them too, though the rows stay for the owner
     for (const c of children) {
       expect([c[0], await childCount(t.app, c)]).toEqual([c[0], 0])

@@ -174,6 +174,63 @@ export function canSeePaymentInstructions(p: PersonGateFacts, part: OwnParticipa
 /** canSeeOwnExecutedDocs (§5.5, R-SIG-06): narrow exception. Only whether the file is the person's own. */
 export const canSeeOwnExecutedDocs = (own: boolean) => own
 
+/**
+ * canSeeSignedAgreement (R-ADM-13, PRD v0.35): the company's signed investment agreement in the deal's files area, once the
+ * company is paid. The lead, co-leads and team, and whoever holds an investment in the deal; like the person's own executed
+ * documents (R-CLS-05) a lapsed statement or a hold does not take it away. Someone who did not invest never sees it.
+ */
+export function canSeeSignedAgreement(f: { state: AnyDealState; administers: boolean; invested: bigint | null }): boolean {
+  if (f.state !== 'settled' && f.state !== 'closed') return false
+  return f.administers === true || (f.invested !== null && f.invested > 0n)
+}
+
+export interface OwnInvestment {
+  own: boolean
+  /** `invested` after the final amounts were confirmed; null when none (not confirmed, invalidated, returned to live, cancelled). */
+  invested: bigint | null
+  /** The confirmation still holds (R-CLS-04). */
+  confirmationValid: boolean
+}
+
+/** canSeeOwnInvestmentRecord (§5.5, R-CLS-04): narrow exception. Ignores qualification and holds; needs a confirmed `invested` > 0. */
+export function canSeeOwnInvestmentRecord(r: OwnInvestment): boolean {
+  return r.own === true && r.confirmationValid === true && r.invested !== null && r.invested > 0n
+}
+
+export interface InvestmentRecordView {
+  company: string
+  invested: bigint
+  /** Equity only, and only after close or where the pack shows the price earlier (R-PAGE-02): shares give the price away. */
+  sharePriceMicros: bigint | null
+  microShares: bigint | null
+  state: AnyDealState
+}
+
+/**
+ * R-PAGE-02: the share price (and the shares, which give it away) is shown from the payout on (`settled`, `closed`), or
+ * earlier where the pack's option says so. One rule for the deal page, the changes shown and the investment record.
+ */
+export const priceShown = (state: AnyDealState, priceBeforeClose: boolean) => state === 'settled' || state === 'closed' || priceBeforeClose === true
+
+/**
+ * The only fields canSeeOwnInvestmentRecord returns, or null when it refuses. `settled` counts as closed: the money is with the
+ * company and the certificates that carry the price go out from there. `priceBeforeClose` is the pack's R-PAGE-02 option.
+ */
+export function ownInvestmentRecord(
+  r: OwnInvestment & { company: string; equity: boolean; sharePriceMicros: bigint | null; microShares: bigint | null },
+  d: { state: AnyDealState; priceBeforeClose: boolean },
+): InvestmentRecordView | null {
+  if (!canSeeOwnInvestmentRecord(r)) return null
+  const price = r.equity === true && priceShown(d.state, d.priceBeforeClose)
+  return {
+    company: r.company,
+    invested: r.invested!,
+    sharePriceMicros: price ? r.sharePriceMicros : null,
+    microShares: price ? r.microShares : null,
+    state: d.state,
+  }
+}
+
 /** canSeeIssuedInstructions (§5.5, R-ELG-03): narrow exception. Not voided; a hold hides them (R-CMP-01). */
 export function canSeeIssuedInstructions(own: boolean, issued: { voided: boolean }, d: DealGateFacts): boolean {
   return own && !issued.voided && !activeHold(d.holds)

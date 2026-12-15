@@ -1,4 +1,5 @@
 // Payment references and deal codes (PRD C-REF-1, §5.5). Pure: the random source is passed in.
+import { normRef } from '@vegeta/deal-calc/reconcile'
 /** A–Z and 2–9 without 0, O, 1, I and L, which are easy to misread. */
 export const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 export const REFERENCE_RANDOM_LENGTH = 6
@@ -17,16 +18,8 @@ export function newReference(prefix: string, random: (n: number) => number): str
   return `${prefix}-${randomPart(random)}`
 }
 
-/** Goten C-REC-1: a–z to A–Z only, and every ASCII character other than a letter or digit dropped. Non-ASCII stays. */
-export function normaliseReference(r: string): string {
-  let out = ''
-  for (const ch of r) {
-    const code = ch.codePointAt(0)!
-    if (code >= 0x61 && code <= 0x7a) out += String.fromCodePoint(code - 32)
-    else if ((code >= 0x41 && code <= 0x5a) || (code >= 0x30 && code <= 0x39) || code > 0x7f) out += ch
-  }
-  return out
-}
+/** Goten C-REC-1 by Goten's own engine (decision K): a–z to A–Z only, and every ASCII character other than a letter or digit dropped. Non-ASCII stays. */
+export const normaliseReference = (r: string): string => normRef(r)
 
 /** The shape C-REF-1 promises, which also meets Goten R-REC-01.2 (one to three parts, 3 to 20 characters). */
 export const REFERENCE_PATTERN = /^[A-Z]{2,4}-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{6}$/

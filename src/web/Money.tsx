@@ -627,10 +627,21 @@ interface RefundPayment {
   dest_account: string
   differs_from_source: boolean
   evidence: string | null
+  /** Codex r4 S1: where the money actually went, when not to the account above. */
+  sent_to_name: string | null
+  sent_to_account: string | null
+  sent_to_evidence: string | null
   prepared_by: string | null
   approved_by: string | null
+  recorded_by: string | null
   sent_on: string | null
   exceptions: string[] | null
+  /** Codex r5 T1: a refund recorded with something to check stays until a reviewer other than its recorder marks it checked. */
+  checked_by: string | null
+  checked_at: string | null
+  check_note: string | null
+  /** R-OPS-06: a refund in a batch is approved, and while waiting cancelled, with the batch only. */
+  batch_id: string | null
 }
 interface MoneyRow {
   participation_id: string
@@ -745,7 +756,9 @@ function Prepare({ row, onDone }: { row: MoneyRow; onDone: () => Promise<void> }
 }
 
 function RecordSent({ row, refund, onDone }: { row: MoneyRow; refund: RefundPayment; onDone: () => Promise<void> }) {
-  const [f, setF] = useState({ amount: asTyped(refund.amount_minor ?? '0'), on: today() })
+  const [f, setF] = useState({ amount: asTyped(refund.amount_minor ?? '0'), on: today(), other: false, name: '', account: '', evidence: '' })
+  // Codex r1 #10: one key per form, so sending it again after a lost reply finds the same record
+  const [key] = useState(() => crypto.randomUUID())
   const { error, run } = useRun()
   const send = (e: FormEvent) => {
     e.preventDefault()
@@ -754,6 +767,8 @@ function RecordSent({ row, refund, onDone }: { row: MoneyRow; refund: RefundPaym
         refund_id: refund.id,
         actual_minor: typed(f.amount),
         sent_on: f.on,
+        ...(f.other ? { dest_name: f.name, dest_account: f.account, ...(f.evidence.trim() ? { evidence: f.evidence } : {}) } : {}),
+        submission_id: key,
       })
       await onDone()
     })
@@ -770,6 +785,29 @@ function RecordSent({ row, refund, onDone }: { row: MoneyRow; refund: RefundPaym
           <input required type="date" value={f.on} onChange={(e) => setF({ ...f, on: e.target.value })} />
         </label>
       </div>
+      <label className="check block">
+        <input type="checkbox" checked={f.other} onChange={(e) => setF({ ...f, other: e.target.checked })} />
+        The money went to another account than {refund.dest_name}, {refund.dest_account}
+      </label>
+      {f.other && (
+        <>
+          <div className="row">
+            <label>
+              Account holder
+              <input required maxLength={200} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
+            </label>
+            <label>
+              Account
+              <input required maxLength={200} value={f.account} onChange={(e) => setF({ ...f, account: e.target.value })} />
+            </label>
+          </div>
+          <label>
+            Evidence for sending it there
+            <textarea maxLength={2000} value={f.evidence} onChange={(e) => setF({ ...f, evidence: e.target.value })} />
+          </label>
+          <p className="hint">The money has gone, so it is recorded either way. With no evidence it is kept to check and reviewers are told.</p>
+        </>
+      )}
       <button type="submit" className="small">
         Record the refund
       </button>
@@ -779,8 +817,9 @@ function RecordSent({ row, refund, onDone }: { row: MoneyRow; refund: RefundPaym
   )
 }
 
-function RefundItem({ row, refund, me, onDone }: { row: MoneyRow; refund: RefundPayment; me: string; onDone: () => Promise<void> }) {
+function RefundItem({ row, refund, me, reviewer, onDone }: { row: MoneyRow; refund: RefundPayment; me: string; reviewer: boolean; onDone: () => Promise<void> }) {
   const [recall, setRecall] = useState('')
+  const [note, setNote] = useState('')
   const { error, run } = useRun()
   const post = (path: string, body: unknown = {}) =>
     void run(async () => {
@@ -788,6 +827,7 @@ function RefundItem({ row, refund, me, onDone }: { row: MoneyRow; refund: Refund
       await onDone()
     })
   const open = refund.state === 'prepared' || refund.state === 'approved' || refund.state === 'sent'
+  const inWaitingBatch = refund.batch_id !== null && refund.state === 'prepared'
   return (
     <li data-testid="refund">
       <div className="panel-head">
@@ -802,8 +842,52 @@ function RefundItem({ row, refund, me, onDone }: { row: MoneyRow; refund: Refund
         {refund.sent_on ? ` · sent on ${refund.sent_on}` : ''}
       </p>
       {refund.evidence && <p className="hint">Evidence: {refund.evidence}</p>}
-      {!!refund.exceptions?.length && <p className="warning">To check: {refund.exceptions.map((x) => EXCEPTION[x] ?? x).join('; ')}.</p>}
+      {refund.sent_to_name && (
+        <p className="warning">
+          Actually sent to {refund.sent_to_name}, {refund.sent_to_account}. Evidence: {refund.sent_to_evidence}
+        </p>
+      )}
+      {/* Codex r6 U7: once checked, its reasons are no longer to check */}
+      {!!refund.exceptions?.length && !refund.checked_at && (
+        <p className="warning">To check: {refund.exceptions.map((x) => EXCEPTION[x] ?? x).join('; ')}.</p>
+      )}
+      {refund.checked_at && (
+        <p className="hint" data-testid="refund-checked">
+          Checked on {refund.checked_at.slice(0, 10)}
+          {refund.exceptions?.length ? ` (${refund.exceptions.map((x) => EXCEPTION[x] ?? x).join('; ')})` : ''}: {refund.check_note}
+        </p>
+      )}
+      {refund.state === 'recorded' &&
+        !!refund.exceptions?.length &&
+        !refund.checked_at &&
+        // Codex r8 W2: an older refund that names nobody is not checked here (the route's words)
+        (refund.recorded_by === null ? (
+          <p className="hint">
+            This refund does not say who recorded it, so no one can show they are someone else: it is not marked checked here and stays on this list.
+          </p>
+        ) : refund.recorded_by === me ? (
+          <p className="hint">You recorded it, so a reviewer other than you marks it checked.</p>
+        ) : !reviewer ? (
+          <p className="hint">A reviewer other than the one who recorded it marks it checked.</p>
+        ) : (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              post('/check', { note })
+            }}
+          >
+            <label>
+              What you checked
+              <textarea required minLength={3} maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} />
+            </label>
+            <button type="submit" className="small">
+              Mark as checked
+            </button>
+          </form>
+        ))}
+      {inWaitingBatch && <p className="hint">Part of a refund batch: it is approved or cancelled with the batch.</p>}
       {refund.state === 'prepared' &&
+        !inWaitingBatch &&
         (refund.prepared_by === me ? (
           <p className="hint">You prepared it, so someone else approves it.</p>
         ) : (
@@ -818,6 +902,7 @@ function RefundItem({ row, refund, me, onDone }: { row: MoneyRow; refund: Refund
       )}
       {open && <RecordSent row={row} refund={refund} onDone={onDone} />}
       {open &&
+        !inWaitingBatch &&
         (refund.state === 'sent' ? (
           <form
             onSubmit={(e) => {
@@ -908,7 +993,7 @@ function HoldSteps({ row, onDone }: { row: MoneyRow; onDone: () => Promise<void>
   )
 }
 
-function MoneyItem({ row, me, onDone }: { row: MoneyRow; me: string; onDone: () => Promise<void> }) {
+function MoneyItem({ row, me, reviewer, onDone }: { row: MoneyRow; me: string; reviewer: boolean; onDone: () => Promise<void> }) {
   const c = row.currency
   const open = row.refunds.some((r) => r.state === 'prepared' || r.state === 'approved' || r.state === 'sent')
   const due = BigInt(row.refund_due_minor ?? '0')
@@ -964,7 +1049,7 @@ function MoneyItem({ row, me, onDone }: { row: MoneyRow; me: string; onDone: () 
       {row.outcome === 'rejected_kyc' && BigInt(row.hold_minor) > 0n && <HoldSteps row={row} onDone={onDone} />}
       <ul className="list stacked">
         {row.refunds.map((r) => (
-          <RefundItem key={r.id} row={row} refund={r} me={me} onDone={onDone} />
+          <RefundItem key={r.id} row={row} refund={r} me={me} reviewer={reviewer} onDone={onDone} />
         ))}
       </ul>
       {!open && !row.needs_check && due > 0n && <Prepare row={row} onDone={onDone} />}
@@ -973,7 +1058,7 @@ function MoneyItem({ row, me, onDone }: { row: MoneyRow; me: string; onDone: () 
 }
 
 /** R-OPS-05: everyone with money due back, held, to check or a refund under way. */
-export function RefundsSection({ me, version, onChange }: { me: string; version: number; onChange: () => void }) {
+export function RefundsSection({ me, reviewer, version, onChange }: { me: string; reviewer: boolean; version: number; onChange: () => void }) {
   const { data, error, reload } = useData<{ rows: MoneyRow[] }>('/api/review/refunds')
   useEffect(() => {
     if (version) void reload()
@@ -990,7 +1075,7 @@ export function RefundsSection({ me, version, onChange }: { me: string; version:
       {data && !data.rows.length && <p className="hint">Nothing due back or held.</p>}
       <ul className="list stacked">
         {data?.rows.map((r) => (
-          <MoneyItem key={r.participation_id} row={r} me={me} onDone={done} />
+          <MoneyItem key={r.participation_id} row={r} me={me} reviewer={reviewer} onDone={done} />
         ))}
       </ul>
     </section>
@@ -1099,7 +1184,8 @@ function useImportParam() {
 }
 
 /** The money page for staff: statement, unallocated money, refunds and holds, payments to check. */
-export function OpsMoney({ me }: { me: string }) {
+/** Codex r6 U7: `reviewer` as on `OpsHome`; marking a refund checked is a reviewer's step (the route's gate is `canReviewDeals`). */
+export function OpsMoney({ me, reviewer }: { me: string; reviewer: boolean }) {
   const openImport = useImportParam()
   const [version, setVersion] = useState(0)
   const bump = () => setVersion((v) => v + 1)
@@ -1110,7 +1196,7 @@ export function OpsMoney({ me }: { me: string }) {
       </p>
       <StatementImport openImport={openImport} onChange={bump} />
       <UnallocatedSection me={me} version={version} onChange={bump} />
-      <RefundsSection me={me} version={version} onChange={bump} />
+      <RefundsSection me={me} reviewer={reviewer} version={version} onChange={bump} />
       <PaymentChecks version={version} onChange={bump} />
     </div>
   )
@@ -1129,7 +1215,7 @@ interface LedgerResult {
 
 export function GotenSection({ dealId }: { dealId: string }) {
   const ledgers = useData<{ ledgers: Array<{ id: string; name: string }> }>(`/api/review/deals/${dealId}/ledgers`)
-  const [roster, setRoster] = useState<{ csv: string; no_reference: string[]; refund_warnings: unknown[]; refund_only_note: string | null } | null>(null)
+  const [roster, setRoster] = useState<{ csv: string; no_reference: string[] } | null>(null)
   const [ledger, setLedger] = useState('')
   const [name, setName] = useState('')
   const [csv, setCsv] = useState('')
@@ -1159,8 +1245,7 @@ export function GotenSection({ dealId }: { dealId: string }) {
             <textarea readOnly value={roster.csv} data-testid="roster" />
           </label>
           {roster.no_reference.length > 0 && <p className="hint">Left out, as no reference was issued to them: {roster.no_reference.join(', ')}.</p>}
-          {roster.refund_warnings.length > 0 && <p className="warning">Some people have money refunded: check their rows in Goten.</p>}
-          {roster.refund_only_note && <p className="hint">{roster.refund_only_note}</p>}
+          <p className="hint">Goten 0.9 or later reads each person's own fee terms, refunds and refund-only rows from this file.</p>
         </>
       )}
       <form onSubmit={send}>

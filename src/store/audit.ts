@@ -16,8 +16,16 @@ export interface AuditEntry {
   detail?: unknown // personal or free-text values; never placed in the audit row itself
 }
 
-export async function appendAudit(c: Tx, k: Keyring, e: AuditEntry): Promise<AuditRecord> {
+/**
+ * The audit chain's lock, held to the end of the transaction. Codex r6 U4: `refreshRelationship` takes it before the
+ * relationship row, so every transaction that writes both takes them in one order (audit lock, then the row).
+ */
+export async function holdAuditLock(c: Pick<Tx, 'query'>) {
   await c.query('SELECT pg_advisory_xact_lock($1)', [AUDIT_LOCK])
+}
+
+export async function appendAudit(c: Tx, k: Keyring, e: AuditEntry): Promise<AuditRecord> {
+  await holdAuditLock(c)
   // a separate statement after the lock: READ COMMITTED gives it a fresh snapshot including the last commit
   const head = (await c.query<{ seq: string; hash: string }>('SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1')).rows[0]
   const pack = (await c.query<{ v: string }>("SELECT p.key || '@' || p.version AS v FROM instance_profile i JOIN regime_pack p ON p.id = i.active_pack_id")).rows[0]

@@ -26,6 +26,7 @@ import { tx, type Db } from '../store/db.ts'
 import { sessionStillLive, type SessionUser } from './auth.ts'
 import { dealById, packOf, REAL_SINCE, type Q } from './d3Core.ts'
 import { closingFacts } from './d4Life.ts'
+import { enteringFacts, type Qualified } from './d5Closing.ts'
 import { hasStake, loadMoney } from './ledger.ts'
 import { messageApproved, modeOf } from './outbox.ts'
 import { pendingReconfirmation, reconfirmClock } from './reconfirm.ts'
@@ -35,6 +36,7 @@ export interface D4WorkDeps {
   db: Db
   k: Keyring
   now?: () => Date
+  qualified: Qualified
 }
 
 const Filter = z.strictObject({
@@ -230,6 +232,23 @@ export function registerD4Work(app: FastifyInstance, d: D4WorkDeps) {
         await add(r.deal_id, { ...base, kind: 'refund', subject: r.id, person: r.name, amountMinor: step.amount, currency, since: step.since, note: step.note })
     }
 
+    // Codex r5 T1 (R-OPS-05): money recorded as refunded with something to check, until a reviewer marks it checked
+    for (const r of await rows<{ id: string; deal_id: string; name: string; actual_minor: string; currency: string; recorded_at: Date }>(
+      `SELECT x.id, p.deal_id, u.name, x.actual_minor::text AS actual_minor, x.currency, x.recorded_at
+         FROM refund_payment x JOIN participation p ON p.id = x.participation_id JOIN user_account u ON u.id = p.user_id
+        WHERE x.state = 'recorded' AND cardinality(x.exceptions) > 0 AND x.checked_at IS NULL AND p.created_at >= ${REAL_SINCE}`,
+    ))
+      await add(r.deal_id, {
+        ...base,
+        kind: 'refund',
+        subject: r.id,
+        person: r.name,
+        amountMinor: BigInt(r.actual_minor),
+        currency: r.currency,
+        since: r.recorded_at,
+        note: 'Refund recorded with something to check.',
+      })
+
     // compliance holds (R-CMP-01)
     for (const r of await rows<{ id: string; level: string; target_id: string | null; applied_at: Date }>(
       `SELECT id, level, target_id::text AS target_id, applied_at FROM compliance_hold WHERE released_at IS NULL AND applied_at >= ${REAL_SINCE}`,
@@ -273,6 +292,34 @@ export function registerD4Work(app: FastifyInstance, d: D4WorkDeps) {
         since: r.since,
         deadline: r.target_close,
         note: r.state === 'closing' ? 'Closing.' : 'The lead asked to close.',
+      })
+
+    // R-CLS-06: a release sheet waits for a second person
+    for (const r of await rows<{ id: string; deal_id: string; amount_minor: string; currency: string; prepared_at: Date }>(
+      `SELECT id, deal_id, amount_minor::text AS amount_minor, currency, prepared_at FROM release_sheet WHERE voided_at IS NULL AND approved_by IS NULL`,
+    ))
+      await add(r.deal_id, {
+        ...base,
+        kind: 'release_sheet',
+        subject: r.id,
+        amountMinor: BigInt(r.amount_minor),
+        currency: r.currency,
+        since: r.prepared_at,
+        note: 'Prepared: another person approves it before the company is paid.',
+      })
+
+    // R-CLS-06.1: a payout that did not settle the deal; its owner is who works on it (the recorder, when they have no stake)
+    for (const r of await rows<{ id: string; deal_id: string; amount_minor: string; currency: string; recorded_at: Date; reasons: string[] }>(
+      `SELECT id, deal_id, amount_minor::text AS amount_minor, currency, recorded_at, exception_reasons AS reasons FROM disbursement WHERE exception = 'open'`,
+    ))
+      await add(r.deal_id, {
+        ...base,
+        kind: 'payout_exception',
+        subject: r.id,
+        amountMinor: BigInt(r.amount_minor),
+        currency: r.currency,
+        since: r.recorded_at,
+        note: `Paid out without settling: ${r.reasons[0]}${r.reasons.length > 1 ? ` (and ${r.reasons.length - 1} more)` : ''}`,
       })
 
     // money nobody's yet (R-OPS-04); its owner is who works on it
@@ -449,7 +496,10 @@ export function registerD4Work(app: FastifyInstance, d: D4WorkDeps) {
           if (p.outcome === 'active') due += BigInt(p.cash_due_minor)
         }
         const deal = (await dealById(c, r.id))!
-        const gaps = ['live', 'closing_requested', 'closing'].includes(r.state) ? closingGaps(await closingFacts(c, deal, today)) : null
+        // R-CLS-01: committed T until the decisions are made, allocated T once the deal is closing (tech design §8.2)
+        const asked = ['live', 'closing_requested', 'closing'].includes(r.state) ? await closingFacts(c, deal, today) : null
+        const facts = asked && r.state === 'closing' ? (await enteringFacts(c, deal, today, d.qualified, asked)).closing : asked
+        const gaps = facts ? closingGaps(facts) : null
         const b = boardRow({ state: r.state, targetClose: r.target_close, today, targetHistory: history, receivedMinor: received, gaps })
         out.push({
           id: r.id,

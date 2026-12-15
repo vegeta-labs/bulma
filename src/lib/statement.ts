@@ -6,9 +6,12 @@
 //   (C-REC-1, C-REC-2); a period, not a full snapshot, so rows it lacks are never offered for reversal;
 // - Goten's exported reconciliation ledger for one deal (its `ledgerCsv`), read back as one receipt per booked bank line; a full
 //   snapshot within its ledger, so a booked line that is gone is offered for reversal;
-// - the roster Bulma exports for Goten to import (Goten §5.5 commitments columns, plus `refund_only`, decision R28 (2)).
+// - the roster Bulma exports for Goten to import (Goten 0.9 §5.5 commitments columns with own terms, `refunded`, `refund_only`).
 import { csvCell, CsvError, csvRows, trimAscii, uncell } from './csv.ts'
+import type { LinkFee } from './fees.ts'
+import type { Outcome } from './participation.ts'
 import { normaliseReference } from './reference.ts'
+import { tokenRuns } from '@vegeta/deal-calc/reconcile'
 
 export const MAX_FILE_ROWS = 5000
 /** Goten LIMITS: transaction ID 80, payer and reference 200 characters. */
@@ -232,21 +235,8 @@ export function lineKeys(lines: ReadonlyArray<Pick<BankLine, 'transactionId' | '
 export const lineFingerprint = (l: Pick<BankLine, 'date' | 'amountMinor' | 'payer' | 'reference'>) =>
   JSON.stringify([l.date, String(l.amountMinor), l.payer, l.reference])
 
-/** Goten C-REC-2 run over the memo: every 1 to 3 neighbouring parts joined, C-REC-1 normalised. */
-function memoRuns(memo: string): Set<string> {
-  const parts = memo
-    // C-REC-1: every ASCII character other than a letter or digit separates, control characters included
-    // oxlint-disable-next-line no-control-regex
-    .split(/[\x00-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/)
-    .filter(Boolean)
-    .map(normaliseReference)
-  const runs = new Set<string>()
-  for (let i = 0; i < parts.length; i++) {
-    let joined = ''
-    for (let k = i; k < Math.min(parts.length, i + 3); k++) runs.add((joined += parts[k]))
-  }
-  return runs
-}
+/** Goten C-REC-2 run over the memo by Goten's own engine (decision K): every 1 to 3 neighbouring parts joined, C-REC-1 normalised. */
+const memoRuns = (memo: string): Set<string> => new Set(tokenRuns(memo))
 
 /** A payment reference somewhere in the instance (C-REF-1 makes them unique once normalised). */
 export interface ReferenceHolder {
@@ -498,36 +488,40 @@ export interface RosterPerson {
   /** D; null for someone who never committed. */
   dueMinor: bigint | null
   scheme: 'none' | 'seis' | 'eis'
-  /** In a terminal state (§5.2): exported with `refund_only` so their money is matched, not chased. */
-  terminal: boolean
+  /** `withdrawn` is exported as `refund_only` withdrawn, any other terminal state as closed (§5.2, tech design §8.1). */
+  outcome: Outcome
+  /** The terms frozen on their invitation: written in full, never left to Goten's deal default. */
+  fee: LinkFee
+  carryBps: number
   /** Refunds recorded plus in flight (approved or sent), the same measure as N (§5.7). */
   refundedMinor: bigint
-  /** N. */
-  onHandMinor: bigint
 }
 
 export interface RosterExport {
   csv: string
   /** Committed but no reference issued: Goten needs one, so the row is left out and named. */
   noReference: string[]
-  /**
-   * §5.7: Goten counts gross money received, so for anyone with money refunded or on its way back its chase figures are smaller
-   * than Bulma's. Shown before the download.
-   */
-  refundWarnings: Array<{ participation: string; refundedMinor: bigint; bulmaShortMinor: bigint; gotenShortMinor: bigint }>
 }
 
-export const ROSTER_HEADER = 'investor_id,name,email,reference,cash_due,scheme,refund_only,currency'
+export const ROSTER_HEADER =
+  'investor_id,name,email,reference,cash_due,scheme,own_fee_mode,own_fee_rate,own_fee_fixed,carry,refunded,refund_only,currency'
 const SCHEME_OUT = { none: 'none', seis: 'SEIS', eis: 'EIS' } as const
+/** Goten I-02: a rate as a percentage with two decimals, `400` bps → `4.00`. */
+export function plainRate(bps: number): string {
+  // a rate in bps is a whole number from 0 to 10,000 (fee and carry alike); anything else is a bug upstream
+  if (!Number.isInteger(bps) || bps < 0 || bps > 10_000) throw new RangeError('a rate is whole bps from 0 to 10,000')
+  return `${Math.trunc(bps / 100)}.${String(bps % 100).padStart(2, '0')}`
+}
 
 /**
- * §5.7 roster for Goten's commitments import (Goten §5.5 columns, I-09). Everyone with a reference and a D; terminal people
- * flagged `refund_only` (decision R28 (2): Goten ignores the column and says so, so the export also warns). Only before
- * `settled`: after it Bulma is the only ledger.
+ * §5.7 roster for Goten's commitments import (Goten 0.9 §5.5 columns, I-09). Everyone with a reference and a D, each with their
+ * own full fee terms and carry: an empty `own_fee_mode` means "the deal's default terms" in Goten, so it is never empty (no
+ * cash fee is `on_top` with both amounts empty). `refunded` lets Goten reconcile net, as Bulma does. Only before `settled`:
+ * after it Bulma is the only ledger.
  */
 export function rosterExport(people: readonly RosterPerson[], currency: string, settled: boolean): RosterExport {
   if (settled) throw new RangeError('the roster is not exported once the deal is settled')
-  const out: RosterExport = { csv: '', noReference: [], refundWarnings: [] }
+  const out: RosterExport = { csv: '', noReference: [] }
   const lines = [ROSTER_HEADER]
   for (const p of people) {
     if (p.dueMinor === null) continue
@@ -535,6 +529,8 @@ export function rosterExport(people: readonly RosterPerson[], currency: string, 
       out.noReference.push(p.participation)
       continue
     }
+    if (p.refundedMinor < 0n) throw new RangeError('refunds cannot be negative')
+    const f = p.fee
     lines.push(
       [
         csvCell(p.participation),
@@ -543,19 +539,15 @@ export function rosterExport(people: readonly RosterPerson[], currency: string, 
         csvCell(p.reference),
         plainMoney(p.dueMinor),
         SCHEME_OUT[p.scheme],
-        p.terminal ? 'yes' : '',
+        f.kind === 'none' ? 'on_top' : f.mode,
+        f.kind === 'percent' ? plainRate(f.bps) : '',
+        f.kind === 'fixed' ? plainMoney(f.minor) : '',
+        plainRate(p.carryBps),
+        plainMoney(p.refundedMinor),
+        p.outcome === 'active' ? '' : p.outcome === 'withdrawn' ? 'withdrawn' : 'closed',
         currency,
       ].join(','),
     )
-    if (p.refundedMinor > 0n) {
-      const short = (got: bigint) => (p.dueMinor! > got ? p.dueMinor! - got : 0n)
-      out.refundWarnings.push({
-        participation: p.participation,
-        refundedMinor: p.refundedMinor,
-        bulmaShortMinor: short(p.onHandMinor),
-        gotenShortMinor: short(p.onHandMinor + p.refundedMinor),
-      })
-    }
   }
   out.csv = lines.join('\r\n') + '\r\n'
   return out

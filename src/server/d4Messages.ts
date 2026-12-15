@@ -54,13 +54,17 @@ const FilterQuery = z.strictObject({
     .optional(),
 })
 const Text = z.strictObject({ subject: z.string().max(1_000), body: z.string().max(20_000) })
-const Create = Text.extend({ to: z.union([z.strictObject({ filter: Filter }), z.strictObject({ invitation_id: Uuid })]) })
+const Create = Text.extend({
+  // R-COM-05: `investors` is a company update, the only message once the deal is closed
+  to: z.union([z.strictObject({ filter: Filter }), z.strictObject({ invitation_id: Uuid }), z.strictObject({ investors: z.literal(true) })]),
+})
+type Kind = 'bulk' | 'single' | 'company_update'
 
 interface MessageRow {
   id: string
   deal_id: string
   author: string
-  kind: 'bulk' | 'single'
+  kind: Kind
   audience: AudienceFilter | null
   invitation_id: string | null
   subject: string | null
@@ -98,10 +102,29 @@ export function registerD4Messages(app: FastifyInstance, d: D4MessagesDeps) {
   }
 
   /** Why this lead cannot write or send now; the deal's state, a hold and the operator's switch as they are now. */
-  async function refusal(c: Q, deal: D3Deal, lead: boolean, bulk: boolean) {
+  async function refusal(c: Q, deal: D3Deal, lead: boolean, kind: Kind) {
     const gate = await dealGateFacts(c, deal)
-    return messageRefusal({ state: gate.state, isLead: lead, held: activeHold(gate.holds), bulk, bulkAllowed: (await policyNow(c)).bulkPromo })
+    return messageRefusal({
+      state: gate.state,
+      isLead: lead,
+      held: activeHold(gate.holds),
+      // a company update goes to many people at once too, so the operator's switch covers it (R-CMP-03)
+      bulk: kind !== 'single',
+      bulkAllowed: (await policyNow(c)).bulkPromo,
+      companyUpdate: kind === 'company_update',
+    })
   }
+
+  /** R-COM-05: whoever holds an investment in the deal, once each. */
+  const investorsOf = async (c: Q, deal: D3Deal) =>
+    (
+      await c.query<{ userId: string; name: string }>(
+        `SELECT u.id AS "userId", u.name FROM user_account u WHERE EXISTS (
+           SELECT 1 FROM participation p WHERE p.user_id = u.id AND p.deal_id = $1 AND p.outcome = 'active' AND p.invested_minor > 0 AND p.created_at >= ${REAL_SINCE})
+         ORDER BY u.name, u.id`,
+        [deal.id],
+      )
+    ).rows
 
   const messageOf = async (c: Q, deal: string, id: string) =>
     (await c.query<MessageRow>(`SELECT * FROM message WHERE id = $1 AND deal_id = $2 AND created_at >= ${REAL_SINCE} FOR UPDATE`, [id, deal])).rows[0] ?? null
@@ -148,10 +171,11 @@ export function registerD4Messages(app: FastifyInstance, d: D4MessagesDeps) {
     const b = Create.parse(req.body)
     return dealTx(req.user!, Uuid.parse(req.params.id), async (c, deal, lead) => {
       const bulk = 'filter' in b.to
-      const no = await refusal(c, deal, lead, bulk)
+      const kind: Kind = 'investors' in b.to ? 'company_update' : bulk ? 'bulk' : 'single'
+      const no = await refusal(c, deal, lead, kind)
       if (no) throw new Refused(no)
       checkText(b.subject, b.body)
-      if (!bulk) await singleRecipient(c, deal, (b.to as { invitation_id: string }).invitation_id)
+      if (kind === 'single') await singleRecipient(c, deal, (b.to as { invitation_id: string }).invitation_id)
       const id = randomUUID()
       const sha = messageSha(b.subject, b.body)
       await c.query(
@@ -160,15 +184,15 @@ export function registerD4Messages(app: FastifyInstance, d: D4MessagesDeps) {
           id,
           deal.id,
           req.user!.id,
-          bulk ? 'bulk' : 'single',
+          kind,
           bulk ? JSON.stringify((b.to as { filter: AudienceFilter }).filter) : null,
-          bulk ? null : (b.to as { invitation_id: string }).invitation_id,
+          kind === 'single' ? (b.to as { invitation_id: string }).invitation_id : null,
           b.subject,
           b.body,
           sha,
         ],
       )
-      await appendAudit(c, d.k, { actor: req.user!.id, action: 'message.written', entity: id, detail: { deal: deal.id, kind: bulk ? 'bulk' : 'single' } })
+      await appendAudit(c, d.k, { actor: req.user!.id, action: 'message.written', entity: id, detail: { deal: deal.id, kind } })
       return { id, content_sha256: sha, needs_approval: await approvalNeeded(c) }
     })
   })
@@ -179,7 +203,7 @@ export function registerD4Messages(app: FastifyInstance, d: D4MessagesDeps) {
     return dealTx(req.user!, Uuid.parse(req.params.id), async (c, deal, lead) => {
       const m = await messageOf(c, deal.id, Uuid.parse(req.params.mid))
       if (!m) throw new Refused(NOT_FOUND)
-      const no = await refusal(c, deal, lead, m.kind === 'bulk')
+      const no = await refusal(c, deal, lead, m.kind)
       if (no) throw new Refused(no)
       if (m.sent_at) throw new Refused('This message has already been sent.')
       checkText(b.subject, b.body)
@@ -196,19 +220,23 @@ export function registerD4Messages(app: FastifyInstance, d: D4MessagesDeps) {
     const out = await dealTx(req.user!, Uuid.parse(req.params.id), async (c, deal, lead) => {
       const m = await messageOf(c, deal.id, Uuid.parse(req.params.mid))
       if (!m || !m.sha256) throw new Refused(NOT_FOUND)
-      const no = await refusal(c, deal, lead, m.kind === 'bulk')
+      const no = await refusal(c, deal, lead, m.kind)
       if (no) throw new Refused(no)
       if (m.sent_at) throw new Refused('This message has already been sent.')
       // what the lead read is what goes, and only as approved
       if (m.sha256 !== b.content_sha256) throw new Refused('This message has changed since you opened it. Open it again.')
       if (!(await messageApproved(c, await modeOf(c), m.id))) throw new Refused('An approver must approve this message before it can be sent.')
       const people =
-        m.kind === 'bulk' ? audienceOf(await d.audienceRows(c, deal, req.user!.id, lead), m.audience!) : [await singleRecipient(c, deal, m.invitation_id!)]
+        m.kind === 'company_update'
+          ? await investorsOf(c, deal)
+          : m.kind === 'bulk'
+            ? audienceOf(await d.audienceRows(c, deal, req.user!.id, lead), m.audience!)
+            : [await singleRecipient(c, deal, m.invitation_id!)]
       if (!people.length) throw new Refused('Nobody is in this group.')
       let sent = 0
       const excluded: { name: string; why: string }[] = []
       for (const p of people) {
-        const { delivery, warning } = await d.messageFor(c, p.userId, deal.id)
+        const { delivery, warning } = await d.messageFor(c, p.userId, m.id)
         const email = (await c.query<{ email: string }>('SELECT email FROM user_account WHERE id = $1', [p.userId])).rows[0]!.email
         const outbox =
           delivery.kind === 'excluded'
@@ -289,7 +317,7 @@ export function registerD4Messages(app: FastifyInstance, d: D4MessagesDeps) {
       ).rows
       const out = []
       for (const r of rows) {
-        const { delivery, warning } = await d.messageFor(c, who.id, r.deal_id)
+        const { delivery, warning } = await d.messageFor(c, who.id, r.id)
         const open = delivery.kind === 'message' && r.body !== null
         out.push({
           id: r.id,

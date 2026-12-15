@@ -1,0 +1,5 @@
+investor_id,name,email,reference,cash_due,scheme,own_fee_mode,own_fee_rate,own_fee_fixed,carry,refunded,refund_only,currency
+p-amelia,Amelia Hart,amelia@example.com,NW-7K2M9Q,10400.00,SEIS,on_top,4.00,,20.00,0.00,,GBP
+p-ben,"'=HYPERLINK(""x"")",ben@example.com,NW-AB3CD4,5000.00,EIS,deducted,,250.00,0.00,0.00,,GBP
+p-chloe,"O'Neil, Chloe",chloe@example.com,NW-QR5ST6,20000.00,none,on_top,,,20.00,300.00,withdrawn,GBP
+p-eve,Eve Out,eve@example.com,NW-EV7EV8,1000.00,none,on_top,,,100.00,0.00,closed,GBP

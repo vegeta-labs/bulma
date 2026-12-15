@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { sandboxPaymentInstruction, type Mode } from '../lib/instance.ts'
+import type { Outcome } from '../lib/participation.ts'
 import {
   lineFingerprint,
   lineKeys,
@@ -24,7 +25,7 @@ import { appendAudit } from '../store/audit.ts'
 import type { Keyring } from '../store/crypto.ts'
 import type { Db, Tx } from '../store/db.ts'
 import type { SessionUser } from './auth.ts'
-import { dealById, REAL_SINCE, type Q } from './d3Core.ts'
+import { dealById, linkFee, REAL_SINCE, type FrozenTerms, type Q } from './d3Core.ts'
 import { staffMoneyTx } from './d4Money.ts'
 import { dealCurrency, hasStake, loadMoney, NO_ACCOUNT, recordReceipt, reverseReceipt, TAKES_MONEY } from './ledger.ts'
 import type { MailQueue } from './outbox.ts'
@@ -646,12 +647,14 @@ export function registerD4Import(app: FastifyInstance, d: D4ImportDeps) {
         issued: boolean
         name: string
         email: string
+        terms: FrozenTerms | null
       }>(
-        `SELECT p.id, p.outcome, p.scheme, p.cash_due_minor, p.reference, u.email,
+        `SELECT p.id, p.outcome, p.scheme, p.cash_due_minor, p.reference, u.email, i.terms_snapshot AS terms,
                 EXISTS (SELECT 1 FROM issued_instruction i WHERE i.participation_id = p.id) AS issued,
                 coalesce(v.fields->>'full_name', v.fields->>'name', '') AS name
            FROM participation p JOIN user_account u ON u.id = p.user_id
            JOIN legal_entity e ON e.id = p.entity_id JOIN legal_entity_version v ON v.entity_id = e.id AND v.version = e.current_version
+           JOIN deal_invitation i ON i.id = p.invitation_id
           WHERE p.deal_id = $1 ORDER BY p.join_seq`,
         [dealId],
       )
@@ -659,6 +662,8 @@ export function registerD4Import(app: FastifyInstance, d: D4ImportDeps) {
     const roster = []
     for (const p of people) {
       const m = (await loadMoney(d.db, p.id))!
+      // tech design §8.1: each person's own terms in full; a commitment always has them frozen
+      if (!p.terms) throw new Refused('Some terms were never frozen on an invitation: the roster cannot be made.')
       roster.push({
         participation: p.id,
         name: p.name,
@@ -667,23 +672,16 @@ export function registerD4Import(app: FastifyInstance, d: D4ImportDeps) {
         reference: p.issued ? p.reference : null,
         dueMinor: BigInt(p.cash_due_minor),
         scheme: p.scheme,
-        terminal: p.outcome !== 'active',
+        outcome: p.outcome as Outcome,
+        fee: linkFee(p.terms),
+        carryBps: p.terms.carry_bps,
         refundedMinor: m.figures.refunded + m.figures.inFlight,
-        onHandMinor: m.figures.onHand,
       })
     }
     const out = rosterExport(roster, await dealCurrency(d.db, dealId), false)
     return {
       csv: out.csv,
       no_reference: out.noReference,
-      refund_warnings: out.refundWarnings.map((w) => ({
-        participation_id: w.participation,
-        refunded_minor: String(w.refundedMinor),
-        bulma_short_minor: String(w.bulmaShortMinor),
-        goten_short_minor: String(w.gotenShortMinor),
-      })),
-      // R28 (2): Goten does not read the column yet; it says so and ignores it
-      refund_only_note: roster.some((r) => r.terminal && r.reference) ? 'Goten ignores the refund_only column for now: mark those people by hand there.' : null,
     }
   })
 }

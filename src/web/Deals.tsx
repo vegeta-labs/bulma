@@ -4,6 +4,9 @@ import { LiveDealTools } from './LeadLive.tsx'
 import { DealLifecycle } from './Life.tsx'
 import { LeadChanges } from './DealChange.tsx'
 import { InvestorPreview } from './Invest.tsx'
+import { LeadControllers } from './Controllers.tsx'
+import { LeadClosing } from './Closing.tsx'
+import { LeadAfterClose } from './AfterClose.tsx'
 import { type Draft, type Problem as DraftProblem, type Section, SECTIONS, withEffectiveMinimum } from '../lib/draft.ts'
 import { platformFee, type FeeConfig } from '../lib/fees.ts'
 import { draftAmountToTyped, draftPercentToTyped, draftPriceToTyped, typedAmountToDraft, typedPercentToDraft, typedPriceToDraft } from '../lib/pounds.ts'
@@ -486,7 +489,7 @@ function Terms({ draft, deal, problems, part }: SectionProps) {
             {...money}
             required
             disabled={t.price_is_placeholder === true}
-            hint="Up to six decimal places."
+            hint="Up to six decimal places, and no more than 1,000,000."
             stored={t.share_price_micros}
             read={draftPriceToTyped}
             write={typedPriceToDraft}
@@ -1255,6 +1258,8 @@ export function DealPage({ id }: { id: string }) {
   const [sent, setSent] = useState(0)
   const { error, run } = useRun()
   const refresh = useCallback(() => void reload(), [reload])
+  // the closing box reads the controllers' checks too: a change to the list shows there at once
+  const [checks, setChecks] = useState(0)
   const rev = useRef(0)
   // the approval that goes with the copy on screen; a later refresh of the page's other data must not swap it
   const shownApproval = useRef<string | null>(null)
@@ -1504,7 +1509,10 @@ export function DealPage({ id }: { id: string }) {
       {deal.can_manage && deal.approved_version !== null && <LeadChanges dealId={id} version={sent} />}
       {deal.can_edit && <Team deal={deal} refresh={reload} />}
       <CompanyCheck deal={deal} refresh={reload} />
-      <DealLifecycle dealId={id} state={deal.state} currency={deal.draft.terms?.currency ?? 'GBP'} onChange={refresh} />
+      {deal.can_manage && deal.investee && <LeadControllers dealId={id} state={deal.state} onChange={() => setChecks((n) => n + 1)} />}
+      <DealLifecycle dealId={id} state={deal.state} currency={deal.draft.terms?.currency ?? 'GBP'} onChange={refresh} checks={checks} />
+      {deal.investee && <LeadClosing dealId={id} state={deal.state} currency={deal.draft.terms?.currency ?? 'GBP'} onChange={refresh} />}
+      {deal.investee && <LeadAfterClose dealId={id} state={deal.state} currency={deal.draft.terms?.currency ?? 'GBP'} />}
       {deal.state !== 'rejected' && <LiveDealTools dealId={id} state={deal.state} />}
       {deal.approved_version !== null && <InvestorPreview dealId={id} />}
       {/* both are for anyone who runs the deal, the lead and the team alike (canAdministerDeal), whatever the deal's state;

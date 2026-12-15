@@ -27,13 +27,13 @@ interface Closing {
 }
 
 /** R-CLS-00: what closing still needs; asking needs the confirmation, and pauses the links until closing or taken back. */
-function ClosingBox({ dealId, state, currency, onChange }: { dealId: string; state: string; currency: string; onChange: () => void }) {
+function ClosingBox({ dealId, state, currency, onChange, checks }: { dealId: string; state: string; currency: string; onChange: () => void; checks: number }) {
   const { data, reload } = useData<Closing>(`/api/deals/${dealId}/closing`)
   const [sure, setSure] = useState(false)
   const { error, run } = useRun()
   useEffect(() => {
     void reload()
-  }, [state, reload])
+  }, [state, checks, reload])
   if (!data) return null
   const move = (path: string, body?: unknown) =>
     void run(async () => {
@@ -193,13 +193,27 @@ const CLOSABLE = ['live', 'closing_requested']
 const CANCELLABLE = ['live', 'closing_requested', 'closing']
 
 /** On the lead's deal page once it is live. */
-export function DealLifecycle({ dealId, state, currency, onChange }: { dealId: string; state: string; currency: string; onChange: () => void }) {
+/** `checks` changes when something the closing checks read changed on this page (the company's controllers). */
+export function DealLifecycle({
+  dealId,
+  state,
+  currency,
+  onChange,
+  checks = 0,
+}: {
+  dealId: string
+  state: string
+  currency: string
+  onChange: () => void
+  checks?: number
+}) {
   if (!CANCELLABLE.includes(state)) return null
   return (
     <section className="card" data-testid="deal-life">
       <h2>Closing and cancelling</h2>
-      {CLOSABLE.includes(state) && <ClosingBox dealId={dealId} state={state} currency={currency} onChange={onChange} />}
-      {CLOSABLE.includes(state) && <WaitlistBox dealId={dealId} currency={currency} />}
+      {CLOSABLE.includes(state) && <ClosingBox dealId={dealId} state={state} currency={currency} onChange={onChange} checks={checks} />}
+      {/* R-ALO-04: asking to close ends the waiting list, and nobody is let in after (`releaseRefusal`); an open page drops it at once */}
+      {state === 'live' && <WaitlistBox dealId={dealId} currency={currency} />}
       <CancelBox dealId={dealId} />
     </section>
   )
@@ -249,6 +263,7 @@ const CLOCK: Record<Reconfirmation['clock'], string> = {
 
 function CancelItem({ r, onDone }: { r: CancelRequest; onDone: () => void }) {
   const [note, setNote] = useState('')
+  const [noWire, setNoWire] = useState('')
   const { error, run } = useRun()
   const post = (path: string, body: unknown) =>
     void run(async () => {
@@ -270,7 +285,11 @@ function CancelItem({ r, onDone }: { r: CancelRequest; onDone: () => void }) {
           <p className="hint">
             Confirming ends every commitment, voids payment details with an urgent mail, and puts a refund on the to-do list for everyone whose money arrived.
           </p>
-          <button type="button" onClick={() => post('confirm', {})}>
+          <label>
+            Only if a release sheet is open: how you know no money went to the company
+            <textarea maxLength={2000} value={noWire} onChange={(e) => setNoWire(e.target.value)} />
+          </label>
+          <button type="button" onClick={() => post('confirm', noWire.trim() ? { money_not_sent: noWire.trim() } : {})}>
             Confirm the cancellation
           </button>
           <label>

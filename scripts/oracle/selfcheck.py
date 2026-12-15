@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True  # do not leave __pycache__ beside the oracle
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # python3 -I leaves the script folder off the path
 
 import oracle  # noqa: E402
 
@@ -263,7 +264,7 @@ Y, NO = True, False
 class Pence(int):
     """A row figure already in pence, not £1,000s."""
 
-# money_sequence: (label, outcome, D, allocated cash, [(event, (accepted, N, E, H, due or None))]), amounts in £1,000.
+# money_sequence: (label, outcome, D, allocated cash as None or (amount, settled), [(event, (accepted, N, E, H, due or None))]), amounts in £1,000.
 # needs_check is checked as N < 0 on every step.
 SEQ_CASES = [
     (
@@ -488,13 +489,44 @@ SEQ_CASES = [
     ),
     (
         "C-FEE-4 over-subscribed: allocated cash £100,000 of N £200,000",
-        "active", 200 * K, 100 * K,
+        "active", 200 * K, (100 * K, True),
         [
             (rcv("a", 200), (Y, 200, 0, 0, 100)),
             (appr("r", 101), (NO, 200, 0, 0, 100)),
             (ev("move_out", receipt="a", amount_minor=101 * K), (NO, 200, 0, 0, 100)),
             (ev("move_out", receipt="a", amount_minor=40 * K), (Y, 160, 0, 0, 60)),
             (appr("r", 60), (Y, 100, 0, 0, 0)),
+        ],
+    ),
+    (
+        # N 120, D 100: E 100. Allocated 60: refund due 120 - 60 = 60. Not settled: approval at most N - E - H = 20.
+        "C-FEE-4 / R-OPS-04 confirmed, not settled: approval only the overpayment, move_out up to N - allocated",
+        "active", 100 * K, (60 * K, False),
+        [
+            (rcv("a", 120), (Y, 120, 0, 0, 60)),
+            (appr("x", 21), (NO, 120, 0, 0, 60)),
+            (appr("r", 20), (Y, 100, 0, 0, 40)),
+            (ev("move_out", receipt="a", amount_minor=41 * K), (NO, 100, 0, 0, 40)),
+            (ev("move_out", receipt="a", amount_minor=40 * K), (Y, 60, 0, 0, 0)),
+        ],
+    ),
+    (
+        # N 100 = D: E 100, N - E - H = 0, refund due 100 - 60 = 40. Nothing can be approved before settled.
+        "C-FEE-4 confirmed, not settled, no overpayment: approval capped at 0",
+        "active", 100 * K, (60 * K, False),
+        [
+            (rcv("a", 100), (Y, 100, 0, 0, 40)),
+            (ev("approve_refund", id="x", amount_minor=1), (NO, 100, 0, 0, 40)),
+        ],
+    ),
+    (
+        # Same money as above, settled: the scale-back part is approved too, up to the refund due 60.
+        "C-FEE-4 settled: approval up to the refund due N - allocated - H",
+        "active", 100 * K, (60 * K, True),
+        [
+            (rcv("a", 120), (Y, 120, 0, 0, 60)),
+            (appr("x", 61), (NO, 120, 0, 0, 60)),
+            (appr("r", 60), (Y, 60, 0, 0, 0)),
         ],
     ),
     (
@@ -584,6 +616,581 @@ def check_rejected(label, document):
         check(label, "rejected", "rejected")
     else:
         check(label, result, "rejected")
+
+
+# --- D5: closing and the allocation hand-off (C-FEE-1..3, PRD §5.7, Goten C-ALL-4/5/6/9b, format v1)
+
+VECTORS = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "goten" / "allocation-handoff-v1.vectors.json"
+
+OWN_FEE_CASES = [
+    # (label, T, link fee, own fee)
+    ("own fee: none", 1_000_000, NONE, 0),
+    ("own fee: fixed £250 on top", 1_000_000, fixed(25_000, "on_top"), 25_000),
+    ("own fee: fixed £250 taken from the payment", 975_000, fixed(25_000, "deducted"), 25_000),
+    ("C-FEE-1 4% on top, T £10,000 -> £400", 1_000_000, pct(400, "on_top"), 40_000),
+    ("C-FEE-1 4% on top, T £333.33 -> half-up(13.3332) £13.33", 33_333, pct(400, "on_top"), 1_333),
+    ("TC-FEE-20 4% on top, T £1,000.01 -> £40.00", 100_001, pct(400, "on_top"), 4_000),
+    ("C-FEE-1 4% deducted, T £9,600 -> 9,600 x 0.04 / 0.96 = £400", 960_000, pct(400, "deducted"), 40_000),
+    ("C-FEE-1 4% deducted, T £319.99 -> half-up(13.3329) £13.33", 31_999, pct(400, "deducted"), 1_333),
+    ("TC-J-45 B 4% deducted, T £96,000 -> £4,000", 9_600_000, pct(400, "deducted"), 400_000),
+    ("own fee half-up: 50% on top of 1p is 0.5 -> 1", 1, pct(5_000, "on_top"), 1),
+    ("own fee half-up: 50% on top of 3p is 1.5 -> 2", 3, pct(5_000, "on_top"), 2),
+    ("own fee: 50% deducted of 1p is 1 x 0.5 / 0.5 = 1", 1, pct(5_000, "deducted"), 1),
+    ("own fee: 1bp on top of 4,999p is 0.4999 -> 0", 4_999, pct(1, "on_top"), 0),
+    ("own fee: 1bp on top of 5,000p is exactly 0.5 -> 1", 5_000, pct(1, "on_top"), 1),
+    ("own fee: 1bp deducted of 9,999p is 9,999/9,999 = 1 exactly", 9_999, pct(1, "deducted"), 1),
+    ("own fee: 1bp deducted of 4,999p is 0.49995 -> 0", 4_999, pct(1, "deducted"), 0),
+]
+
+FIXED_FEE = config(rate=0, low=1_000, high=1_000, surcharge=0)  # a flat £10 platform fee, rate 0
+
+
+def flat(minor):
+    """A platform fee of exactly `minor` whatever B is (rate 0, min = max)."""
+    return config(rate=0, low=minor, high=minor, surcharge=0)
+
+
+FINAL_FEE_CASES = [
+    # (label, config or None, payer, [(id, T)], expected): expected is ("ok", fee, [S...]) or (blocked, [ids])
+    ("TC-FEE-14 C-ALL-9b mixed links: B £196,000, fee £4,900 -> S £2,500 and £2,400", config(), "investors",
+     [("A", 10_000_000), ("B", 9_600_000)], ("ok", 490_000, [250_000, 240_000])),
+    ("TC-FEE-13 three equal T, £10 fee: 333.33 each, the penny to the first", FIXED_FEE, "investors",
+     [("a", 100_000), ("b", 100_000), ("c", 100_000)], ("ok", 1_000, [334, 333, 333])),
+    ("TC-FEE-13 two pennies over three equal T go to the first two", flat(2_000), "investors",
+     [("a", 300_000), ("b", 300_000), ("c", 300_000)], ("ok", 2_000, [667, 667, 666])),
+    ("largest remainder beats joining order: 7p over T 1:2:1 -> 1.75, 3.5, 1.75 -> 2, 3, 2", flat(7), "investors",
+     [("a", 10_000), ("b", 20_000), ("c", 10_000)], ("ok", 7, [2, 3, 2])),
+    ("equal remainders, the earlier wins: 1p over T 1:1 -> 1, 0", flat(1), "investors", [("a", 500), ("b", 500)], ("ok", 1, [1, 0])),
+    ("TC-FEE-16 over-subscribed: B is the scaled-back £100,000, fee £4,000", config(), "investors", [("a", 10_000_000)], ("ok", 400_000, [400_000])),
+    ("C-FEE-3 closing example A £60,000 B £40,000: fee £4,000 -> £2,400 and £1,600", config(), "investors",
+     [("A", 6_000_000), ("B", 4_000_000)], ("ok", 400_000, [240_000, 160_000])),
+    ("C-FEE-3 A, B and C: fee £5,000 -> £1,500, £1,000, £2,500", config(), "investors",
+     [("A", 6_000_000), ("B", 4_000_000), ("C", 10_000_000)], ("ok", 500_000, [150_000, 100_000, 250_000])),
+    ("C-FEE-3 B and C leave: A alone carries £4,000", config(), "investors", [("A", 6_000_000)], ("ok", 400_000, [400_000])),
+    ("TC-FEE-15 fee above B: £4,000 minimum over B £3,000 blocks everyone", config(), "investors",
+     [("a", 100_000), ("b", 200_000)], ("platform-fee-exceeds", ["a", "b"])),
+    ("TC-FEE-15 S >= T after the split: 2p over three 1p people -> S 1, 1, 0; first two blocked", flat(2), "investors",
+     [("a", 1), ("b", 1), ("c", 1)], ("platform-fee-exceeds", ["a", "b"])),
+    ("TC-FEE-15 fee exactly B: every S equals its T, all blocked", flat(400_000), "investors",
+     [("a", 100_000), ("b", 300_000)], ("platform-fee-exceeds", ["a", "b"])),
+    ("3p over 2p + 2p: 1.5, 1.5 -> 2, 1; only the first has S >= T", flat(3), "investors",
+     [("a", 2), ("b", 2)], ("platform-fee-exceeds", ["a"])),
+    ("TC-FEE-15 B = 0: no participants, nothing divided", config(), "investors", [], ("no-participants", [])),
+    ("no participants, company payer", config(), "company", [], ("no-participants", [])),
+    ("no participants, lead payer", None, "lead", [], ("no-participants", [])),
+    ("company pays: shares all 0, fee £4,900", config(), "company", [("A", 10_000_000), ("B", 9_600_000)], ("ok", 490_000, [0, 0])),
+    ("company pays and the fee is above B: company-fees-exceed, no ids", config(), "company", [("a", 100_000)], ("company-fees-exceed", [])),
+    ("company pays and the fee equals B: not above, allowed", flat(100_000), "company", [("a", 100_000)], ("ok", 100_000, [0])),
+    ("lead pays: never blocked even when the fee is above B", config(), "lead", [("a", 100_000)], ("ok", 400_000, [0])),
+    ("no platform fee: fee 0, shares 0", None, "investors", [("a", 1), ("b", 5)], ("ok", 0, [0, 0])),
+    ("cap and surcharge at close: B £6,000,000 -> £21,000 split 1:2", config(), "investors",
+     [("a", 200_000_000), ("b", 400_000_000)], ("ok", 2_100_000, [700_000, 1_400_000])),
+]
+
+MICRO_CASES = [
+    # (label, I, price micros, micro shares)
+    ("format §1 example: I £9,750 at £1.25 -> 7,800 shares", 975_000, 1_250_000, 7_800_000_000),
+    ("TC-J-45 A: I £97,500 at £1 -> 97,500 shares", 9_750_000, 1_000_000, 97_500_000_000),
+    ("TC-J-45 B: I £93,600 at £1 -> 93,600 shares", 9_360_000, 1_000_000, 93_600_000_000),
+    ("TC-DRF-02a price £0.015: £1 -> 66.666666 shares (floor)", 100, 15_000, 66_666_666),
+    ("price 3 micros, 1p -> 3,333.333333 shares (floor)", 1, 3, 3_333_333_333),
+    ("I = 0 -> 0", 0, 1_250_000, 0),
+    ("1p at £1 -> 0.01 share exactly", 1, 1_000_000, 10_000),
+    ("1p at £3 -> 0.003333 share (floor)", 1, 3_000_000, 3_333),
+]
+
+ROSTER_CASES = [
+    # (label, fee, carry, refunded, outcome, (mode, rate, fixed, carry, refunded, refund_only))
+    ("TC-IO-10 no cash fee: on_top, rate and fixed empty", NONE, 2_000, 0, "active", ("on_top", "", "", "20.00", "0.00", "")),
+    ("TC-IO-10 4% on top", pct(400, "on_top"), 0, 0, "active", ("on_top", "4.00", "", "0.00", "0.00", "")),
+    ("TC-IO-10 2.5% deducted", pct(250, "deducted"), 2_500, 0, "active", ("deducted", "2.50", "", "25.00", "0.00", "")),
+    ("TC-IO-10 fixed £250 deducted", fixed(25_000, "deducted"), 10_000, 0, "active", ("deducted", "", "250.00", "100.00", "0.00", "")),
+    ("TC-IO-10 fixed £0.05 on top, carry 0.01%", fixed(5, "on_top"), 1, 0, "active", ("on_top", "", "0.05", "0.01", "0.00", "")),
+    ("TC-IO-06 refunded £1,000 (recorded plus in flight)", NONE, 0, 100_000, "active", ("on_top", "", "", "0.00", "1000.00", "")),
+    ("TC-IO-10 withdrawn -> refund_only withdrawn", NONE, 0, 5, "withdrawn", ("on_top", "", "", "0.00", "0.05", "withdrawn")),
+    ("TC-IO-10 removed -> closed", NONE, 0, 0, "removed", ("on_top", "", "", "0.00", "0.00", "closed")),
+    ("TC-IO-10 rejected_kyc -> closed", pct(1, "on_top"), 15, 0, "rejected_kyc", ("on_top", "0.01", "", "0.15", "0.00", "closed")),
+    ("TC-IO-10 excluded_at_close -> closed", NONE, 0, 0, "excluded_at_close", ("on_top", "", "", "0.00", "0.00", "closed")),
+    ("TC-IO-10 deal_cancelled -> closed", NONE, 0, 0, "deal_cancelled", ("on_top", "", "", "0.00", "0.00", "closed")),
+]
+
+
+def person(pid, seq, outcome="active", c=1_000_000, d=None, n=None, fee=NONE, carry=0, referenced=True, allocates=None, scheme="none", name=None, email=None):
+    d = c if d is None else d
+    return {
+        "id": pid,
+        "join_seq": seq,
+        "outcome": outcome,
+        "referenced": referenced,
+        "allocates": outcome == "active" if allocates is None else allocates,
+        "fee": fee,
+        "carry_bps": carry,
+        "commitment_minor": str(c),
+        "due_minor": str(d),
+        "held_minor": str(d if n is None else n),
+        "scheme": scheme,
+        "name": f"Investor {pid}" if name is None else name,
+        "email": email,
+    }
+
+
+def deal(currency="GBP", instrument="equity", price=1_250_000, placeholder=False, cap=None, minimum=0, cfg=None, payer="investors"):
+    return {
+        "currency": currency,
+        "instrument": instrument,
+        "share_price_micros": None if price is None else str(price),
+        "price_placeholder": placeholder,
+        "cap_minor": None if cap is None else str(cap),
+        "minimum_minor": str(minimum),
+        "config": None if cfg is None else as_json_config(cfg),
+        "payer": payer,
+    }
+
+
+def run_projection(deal_, people):
+    return oracle.run_case({"id": "p", "op": "projection", "deal": deal_, "people": people})
+
+
+# Scenario S2 (worked by hand): equity at £1.25, 2.5% with no minimum, company pays.
+#   p4 joins 1st: 4% on top, C £1,000, D = N = £1,040 -> T £1,000, own fee £40, refund 0, I £1,000, 800 shares.
+#   p2 joins 2nd: withdrawn -> refund_withdrawn.
+#   p3 joins 3rd: no fee, C £500, N 0 -> allocation_amount 0, excluded no-funds, refund 0.
+#   p1 joins 4th: 4% on top, C £1,000.01, D = ceil(1,040.0104) = £1,040.02 = N -> T £1,000.01, own fee
+#      half-up(40.0004) = £40.00, refund 1p, I £1,000.01, floor(100001 x 8000) = 800,008,000 micro shares.
+#   p5: active but never sent a reference -> not in the request.
+#   B = £2,000.01, fee half-up(50.00025) = £50.00 (no surcharge below £5m); company_fees £50, wire £2,000.01 - £50 = £1,950.01.
+S2_CFG = config(low=0)
+S2_DEAL = deal(cfg=S2_CFG, payer="company")
+S2_PEOPLE = [
+    person("p1", 40, c=100_001, d=104_002, fee=pct(400, "on_top"), carry=2_000, email="p1@example.com"),
+    person("p2", 20, outcome="withdrawn", n=0, email=""),
+    person("p3", 30, c=50_000, n=0, scheme="eis"),
+    person("p4", 10, c=100_000, d=104_000, fee=pct(400, "on_top"), scheme="seis"),
+    person("p5", 50, referenced=False, allocates=False),
+]
+S2_PARTICIPANTS = [
+    {"id": "p4", "order": "1", "status": "active", "decision": "allocate",
+     "terms": {"fee_mode": "on_top", "fee": {"kind": "rate", "rate_bps": "400"}, "carry_bps": "0"},
+     "commitment": "100000", "cash_due": "104000", "allocation_amount": "104000", "scheme": "SEIS"},
+    {"id": "p2", "order": "2", "status": "withdrawn", "decision": "refund_withdrawn"},
+    {"id": "p3", "order": "3", "status": "active", "decision": "allocate",
+     "terms": {"fee_mode": "on_top", "fee": None, "carry_bps": "0"},
+     "commitment": "50000", "cash_due": "50000", "allocation_amount": "0", "scheme": "EIS"},
+    {"id": "p1", "order": "4", "status": "active", "decision": "allocate",
+     "terms": {"fee_mode": "on_top", "fee": {"kind": "rate", "rate_bps": "400"}, "carry_bps": "2000"},
+     "commitment": "100001", "cash_due": "104002", "allocation_amount": "104002", "scheme": "none"},
+]
+S2_PROJECTION = {
+    "currency": "GBP", "instrument": "equity", "share_price_micros": "1250000", "minimum": "0",
+    "platform_fee": {"rate_bps": "250", "minimum": "0", "maximum": "2000000", "add_on_threshold": "500000000", "add_on_rate_bps": "10", "payer": "company"},
+    "deal_fees": [], "participants": S2_PARTICIPANTS,
+}
+S2_BOOKKEEPING = {"participants": [
+    {"id": "p4", "name": "Investor p4", "money_held": "104000"},
+    {"id": "p2", "name": "Investor p2", "money_held": "0"},
+    {"id": "p3", "name": "Investor p3", "money_held": "0"},
+    {"id": "p1", "name": "Investor p1", "email": "p1@example.com", "money_held": "104002"},
+]}
+S2_RESULT = {
+    "format": "goten.allocation-result/1", "handoff_id": "ho_S2", "engine": "goten-rules/0.9", "projection_hash": None,
+    "can_close": True, "blockers": [],
+    "participants": [
+        {"id": "p4", "allocated": True, "exclusion": None, "target": "100000", "own_fee": "4000", "platform_fee_share": "0",
+         "invested": "100000", "refund": "0", "micro_shares": "800000000"},
+        {"id": "p2", "allocated": False, "exclusion": "not-in-allocation"},
+        {"id": "p3", "allocated": False, "exclusion": "no-funds", "refund": "0"},
+        {"id": "p1", "allocated": True, "exclusion": None, "target": "100001", "own_fee": "4000", "platform_fee_share": "0",
+         "invested": "100001", "refund": "1", "micro_shares": "800008000"},
+    ],
+    "totals": {"received": "208002", "invested": "200001", "investor_fees": "8000", "platform_fee": "5000", "platform_fee_payer": "company",
+               "refunds": "1", "company_fees": "5000", "lead_invoice": "0", "wire": "195001"},
+    "deal_fees": [],
+}
+S2_CASH_USED = ["104000", "0", "0", "104001"]
+
+# Scenario S3: convertible (no shares), no platform fee, one person, fixed £250 taken from the payment:
+#   C = D = N = £10,000 -> T £9,750, own fee £250, I £9,750; wire £9,750.
+S3_DEAL = deal(instrument="convertible", price=None)
+S3_PEOPLE = [person("q1", 1, c=1_000_000, fee=fixed(25_000, "deducted"), carry=1_500)]
+S3_RESULT = {
+    "format": "goten.allocation-result/1", "handoff_id": "ho_S3", "engine": "goten-rules/0.9", "projection_hash": None,
+    "can_close": True, "blockers": [],
+    "participants": [{"id": "q1", "allocated": True, "exclusion": None, "target": "975000", "own_fee": "25000", "platform_fee_share": "0",
+                      "invested": "975000", "refund": "0"}],
+    "totals": {"received": "1000000", "invested": "975000", "investor_fees": "25000", "refunds": "0", "company_fees": "0", "lead_invoice": "0", "wire": "975000"},
+    "deal_fees": [],
+}
+
+
+def read(projection, result_text, handoff_id, engine="goten-rules/0.9"):
+    return oracle.run_case({"id": "r", "op": "read_result", "projection": projection, "handoff_id": handoff_id, "engine": engine, "result_text": result_text})
+
+
+def mutated(base, change):
+    doc = json.loads(json.dumps(base))
+    change(doc)
+    return doc
+
+
+def setter(path, value):
+    """A change that sets doc[path...] = value (a value of DELETE removes the key)."""
+
+    def change(doc):
+        target = doc
+        for key in path[:-1]:
+            target = target[key]
+        if value is DELETE:
+            del target[path[-1]]
+        else:
+            target[path[-1]] = value
+
+    return change
+
+
+DELETE = object()
+
+
+def check_d5():
+    for label, t, fee, expected in OWN_FEE_CASES:
+        check(label, oracle.run_case({"id": "o", "op": "own_fee", "target_minor": str(t), "fee": fee}), {"id": "o", "fee_minor": str(expected)})
+    check_rejected("own_fee T 0", '{"cases":[{"id":"x","op":"own_fee","target_minor":"0","fee":{"kind":"none"}}]}')
+
+    for label, cfg, payer, people, expected in FINAL_FEE_CASES:
+        case = {"id": "f", "op": "final_platform_fee", "config": None if cfg is None else as_json_config(cfg), "payer": payer,
+                "people": [{"id": i, "target_minor": str(t)} for i, t in people]}
+        if expected[0] == "ok":
+            want = {"id": "f", "blocked": None, "fee_minor": str(expected[1]), "shares": [str(s) for s in expected[2]]}
+            check(label + " (shares sum to the fee)", sum(expected[2]) == (expected[1] if payer == "investors" else 0), True)
+        else:
+            want = {"id": "f", "blocked": expected[0], "ids": expected[1]}
+        check(label, oracle.run_case(case), want)
+    check_rejected("final_platform_fee with T 0", '{"cases":[{"id":"x","op":"final_platform_fee","config":null,"payer":"lead","people":[{"id":"a","target_minor":"0"}]}]}')
+    check_rejected(
+        "final_platform_fee with invalid config",
+        '{"cases":[{"id":"x","op":"final_platform_fee","config":' + json.dumps(as_json_config(config(low=2, high=1))) + ',"payer":"lead","people":[]}]}',
+    )
+
+    for label, i, price, expected in MICRO_CASES:
+        check(label, oracle.run_case({"id": "m", "op": "micro_shares", "invested_minor": str(i), "price_micros": str(price)}), {"id": "m", "micro_shares": str(expected)})
+    check_rejected("micro_shares price 0", '{"cases":[{"id":"x","op":"micro_shares","invested_minor":"1","price_micros":"0"}]}')
+
+    for label, fee, carry, refunded, outcome, cells in ROSTER_CASES:
+        case = {"id": "c", "op": "roster_row", "due_minor": "1040000", "fee": fee, "carry_bps": carry, "refunded_minor": str(refunded), "outcome": outcome}
+        keys = ("own_fee_mode", "own_fee_rate", "own_fee_fixed", "carry", "refunded", "refund_only")
+        check(label, oracle.run_case(case), {"id": "c", **dict(zip(keys, cells))})
+    check_rejected("roster_row carry above 10000", '{"cases":[{"id":"x","op":"roster_row","due_minor":"1","fee":{"kind":"none"},"carry_bps":10001,"refunded_minor":"0","outcome":"active"}]}')
+
+    # --- canonical vectors (format §4): bytes and hash, from the shared file
+    vectors = json.loads(VECTORS.read_text(encoding="utf-8"))["vectors"]
+    for v in vectors:
+        if v["kind"] == "canonical":
+            check(f"TC-IO-07 {v['name']} canonical bytes", oracle.canonical_bytes(v["projection"]).hex(), v["canonical_utf8_hex"])
+            check(f"TC-IO-07 {v['name']} hash", oracle.projection_hash(v["projection"]), v["projection_hash"])
+    # the strict reader on the request files: accept ones parse and their hash matches; duplicate key and lone surrogate refused
+    for v in vectors:
+        if v["kind"] == "accept":
+            doc = oracle.read_strict(v["request_text"])
+            check(f"TC-IO-07 {v['name']} strict read, hash recomputed", oracle.projection_hash(doc["projection"]), doc["projection_hash"])
+        if v["name"] in ("refuse_duplicate_key", "refuse_lone_surrogate"):
+            try:
+                oracle.read_strict(v["request_text"])
+                check(f"TC-IO-07 {v['name']} refused by the strict reader", "read", "refused")
+            except oracle.Refused:
+                check(f"TC-IO-07 {v['name']} refused by the strict reader", "refused", "refused")
+    hash_mismatch = next(v for v in vectors if v["name"] == "refuse_hash_mismatch")
+    doc = oracle.read_strict(hash_mismatch["request_text"])
+    check("TC-IO-07 refuse_hash_mismatch: recomputed hash differs", oracle.projection_hash(doc["projection"]) != doc["projection_hash"], True)
+    check("canonical: key order does not matter", oracle.projection_hash({"b": "1", "a": [None, "x"]}), oracle.projection_hash({"a": [None, "x"], "b": "1"}))
+    check("canonical: U+0000, U+007F, '/' and U+2028", oracle.canonical_json({"k": "\x00\x7f/\u2028"}), '{"k":"\\u0000\x7f/\u2028"}')
+
+    # --- the result vector (TC-J-45, C-ALL-9b): the vector's own projection, then the expected result as text
+    vector = next(v for v in vectors if v["kind"] == "result")
+    request = oracle.read_strict(vector["request_text"])
+    tc45 = request["projection"]
+    check("TC-J-45 request projection hash", oracle.projection_hash(tc45), request["projection_hash"])
+    # Bulma's own projection of the same deal: same participants (Bulma sends a maximum, the vector has none, so the platform_fee differs)
+    built = run_projection(
+        deal(price=1_000_000, cfg=config(low=4_000 * POUND, high=HUGE // 10**10, threshold=HUGE // 10**10, surcharge=0)),
+        [person("p_a", 1, c=10_000_000, d=10_400_000, fee=pct(400, "on_top"), name="Investor A"),
+         person("p_b", 2, c=10_000_000, d=10_000_000, fee=pct(400, "deducted"), name="Investor B")],
+    )
+    check("TC-J-45 derived: Bulma's projection has the vector's participants", built["projection"]["participants"], tc45["participants"])
+    # the vector leaves out the optional money_held; Bulma always sends it (SCHEMA: money_held = N)
+    check("TC-J-45 derived: bookkeeping as the vector's plus money_held", built["bookkeeping"],
+          {"participants": [p | {"money_held": m} for p, m in zip(request["bookkeeping"]["participants"], ("10400000", "10000000"))]})
+    expected = vector["expected_result"]
+    hid, eng = request["handoff_id"], request["engine"]
+    check("TC-IO-07 TC-J-45 expected result accepted", read(tc45, json.dumps(expected), hid, eng), {"id": "r", "ok": True, "can_close": True, "cash_used": ["10400000", "10000000"]})
+    check("TC-IO-07 TC-J-45 expected result, compact and reordered", read(tc45, json.dumps(expected, separators=(",", ":"), sort_keys=True), hid, eng)["ok"], True)
+    refused = {"id": "r", "ok": False}
+    tc45_mutations = [
+        ("a changed share (S 250,000 -> 250,001, I kept)", setter(["participants", 0, "platform_fee_share"], "250001")),
+        ("a changed share with I following it", lambda d: d["participants"][0].update(platform_fee_share="250001", invested="9749999")),
+        ("an extra field on a participant", setter(["participants", 1, "note"], "x")),
+        ("an extra top-level field", setter(["comment"], "x")),
+        ("an extra totals field", setter(["totals", "deal_fees"], [])),
+        ("a missing totals field", setter(["totals", "wire"], DELETE)),
+        ("a missing platform_fee_payer", setter(["totals", "platform_fee_payer"], DELETE)),
+        ("platform_fee_payer not the projection's", setter(["totals", "platform_fee_payer"], "lead")),
+        ("a missing top-level deal_fees", setter(["deal_fees"], DELETE)),
+        ("deal_fees not empty", setter(["deal_fees"], [{"id": "x", "amount": "1"}])),
+        ("micro_shares missing for equity", setter(["participants", 0, "micro_shares"], DELETE)),
+        ("micro_shares one too many", setter(["participants", 0, "micro_shares"], "97500000001")),
+        ("own fee one penny off (allocation identity kept with refund)", lambda d: d["participants"][0].update(own_fee="399999", refund="1")),
+        ("allocation identity broken (refund 1)", setter(["participants", 0, "refund"], "1")),
+        ("exclusion set on an allocated person", setter(["participants", 0, "exclusion"], "no-funds")),
+        ("allocated not a boolean", setter(["participants", 0, "allocated"], "true")),
+        ("format not result/1", setter(["format"], "goten.allocation-request/1")),
+        ("handoff_id differs", setter(["handoff_id"], "ho_other")),
+        ("engine differs", setter(["engine"], "goten-rules/0.8")),
+        ("projection_hash differs", setter(["projection_hash"], "sha256:" + "0" * 64)),
+        ("can_close true with a blocker", setter(["blockers"], [{"code": "no-participants", "ids": []}])),
+        ("can_close not a boolean", setter(["can_close"], "true")),
+        ("participants out of order", lambda d: d["participants"].reverse()),
+        ("one participant missing", lambda d: d["participants"].pop()),
+        ("an extra participant row at the end", lambda d: d["participants"].append({"id": "p_c", "allocated": False, "exclusion": "not-in-allocation"})),
+        ("a participant id changed, numbers kept", setter(["participants", 1, "id"], "p_z")),
+        ("received off by one", setter(["totals", "received"], "20400001")),
+        ("invested total off by one (wire kept equal)", lambda d: d["totals"].update(invested="19110001", wire="19110001")),
+        ("investor_fees off", setter(["totals", "investor_fees"], "800001")),
+        ("refunds off", setter(["totals", "refunds"], "1")),
+        ("platform_fee off (shares unchanged)", setter(["totals", "platform_fee"], "490001")),
+        ("company_fees set when investors pay (wire following)", lambda d: d["totals"].update(company_fees="490000", wire="18620000")),
+        ("lead_invoice set when investors pay", setter(["totals", "lead_invoice"], "490000")),
+        ("wire not invested - company_fees", setter(["totals", "wire"], "19109999")),
+        ("leading zero in a money string", setter(["totals", "refunds"], "00")),
+        ("a null amount", setter(["participants", 0, "refund"], None)),
+        ("missing can_close", setter(["can_close"], DELETE)),
+        ("missing blockers", setter(["blockers"], DELETE)),
+        ("both people fully refunded: no one allocated", lambda d: d.update(
+            participants=[{"id": "p_a", "allocated": False, "exclusion": "zero-investment", "refund": "10400000"},
+                          {"id": "p_b", "allocated": False, "exclusion": "zero-investment", "refund": "10000000"}],
+            totals={**d["totals"], "invested": "0", "investor_fees": "0", "platform_fee": "0", "refunds": "20400000", "wire": "0"})),
+    ]
+    for label, change in tc45_mutations:
+        check(f"TC-IO-08 TC-J-45 refused: {label}", read(tc45, json.dumps(mutated(expected, change)), hid, eng), refused)
+    text = json.dumps(expected)
+    raw_refusals = [
+        ("not JSON (truncated)", text[:-1]),
+        ("not JSON (trailing text)", text + "x"),
+        ("not JSON (single quotes)", text.replace('"ho_TCJ45"', "'ho_TCJ45'")),
+        ("a JSON number instead of a string", text.replace('"refund": "0"', '"refund": 0', 1)),
+        ("a negative JSON number", text.replace('"refund": "0"', '"refund": -0', 1)),
+        ("NaN", text.replace('"refund": "0"', '"refund": NaN', 1)),
+        ("a byte-order mark", "\ufeff" + text),
+        ("a duplicate key at the top", text[:-1] + ', "engine": "goten-rules/0.9"}'),
+        ("a duplicate key deep inside", text.replace('"refund": "0"', '"refund": "0", "refund": "0"', 1)),
+        ("an escaped lone high surrogate", text.replace('"ho_TCJ45"', '"ho_TCJ45"', 1).replace('"exclusion": null', '"exclusion": null, "x": "\\ud800"', 1)),
+        ("an escaped lone low surrogate in a value that must match", text.replace('"ho_TCJ45"', '"ho_TCJ45\\udc00"', 1)),
+        ("a raw lone surrogate", text.replace('"ho_TCJ45"', '"ho_TCJ45\ud800"', 1)),
+        ("a raw control character in a string", text.replace('"ho_TCJ45"', '"ho_TCJ45\x01"', 1)),
+        ("a top-level array", "[" + text + "]"),
+        ("empty text", ""),
+    ]
+    for label, raw in raw_refusals:
+        check(f"TC-IO-08 TC-J-45 refused: {label}", read(tc45, raw, hid, eng), refused)
+    # the strict reader alone (inside a result every string is also compared, so these show only here)
+    for label, raw in [("byte-order mark", "\ufeff{}"), ("a number", '{"a":1}'), ("a negative number", '{"a":-1}'),
+                       ("an escaped lone low surrogate", '{"a":"\\udc00"}'), ("an escaped lone high surrogate", '{"a":"\\ud800x"}'),
+                       ("a high surrogate escape then a non-surrogate escape", '{"a":"\\ud800\\u0041"}'),
+                       ("a raw lone surrogate", '{"a":"\ud800"}'), ("a raw lone surrogate in a key", '{"\udc00":"a"}'),
+                       ("a duplicate key in a nested object", '{"a":[{"b":"1","b":"2"}]}'), ("a bad escape", '{"a":"\\x"}'),
+                       ("true in capitals", '{"a":TRUE}'), ("a trailing comma", '{"a":"1",}')]:
+        try:
+            oracle.read_strict(raw)
+            check(f"strict reader refuses {label}", "read", "refused")
+        except oracle.Refused:
+            check(f"strict reader refuses {label}", "refused", "refused")
+    check("strict reader: same key in two objects is not a duplicate", oracle.read_strict('[{"a":"1"},{"a":"2"}]'), [{"a": "1"}, {"a": "2"}])
+    check("strict reader: \\/ and short escapes", oracle.read_strict('"\\/\\b\\f\\n\\r\\t\\"\\\\"'), "/\b\f\n\r\t\"\\")
+    # an escaped surrogate pair is fine; a \u escape of an ASCII letter equals the letter
+    check("strict reader: \\ud83d\\ude00 is one character", oracle.read_strict('{"a":"\\ud83d\\ude00"}'), {"a": "\U0001F600"})
+    check("strict reader: escaped handoff_id still matches", read(tc45, text.replace('"ho_TCJ45"', '"\\u0068o_TCJ45"', 1), hid, eng)["ok"], True)
+    blocked = {"format": "goten.allocation-result/1", "handoff_id": hid, "engine": eng, "projection_hash": request["projection_hash"],
+               "can_close": False, "blockers": [{"code": "platform-fee-exceeds", "ids": ["p_a"]}]}
+    check("blocked result accepted with its blockers", read(tc45, json.dumps(blocked), hid, eng),
+          {"id": "r", "ok": True, "can_close": False, "blockers": [{"code": "platform-fee-exceeds", "ids": ["p_a"]}]})
+    check("blocked result with empty ids accepted", read(tc45, json.dumps(mutated(blocked, setter(["blockers"], [{"code": "scale-back-below-minimum", "ids": []}]))), hid, eng)["ok"], True)
+    blocked_mutations = [
+        ("can_close false with no blocker", setter(["blockers"], [])),
+        ("blocked with participants", setter(["participants"], expected["participants"])),
+        ("blocked with totals", setter(["totals"], expected["totals"])),
+        ("blocked with deal_fees", setter(["deal_fees"], [])),
+        ("blocker code outside the four", setter(["blockers", 0, "code"], "something-else")),
+        ("blocker id not in the projection", setter(["blockers", 0, "ids"], ["p_z"])),
+        ("blocker with an extra field", setter(["blockers", 0, "amount"], "1")),
+        ("blocker without ids", setter(["blockers", 0, "ids"], DELETE)),
+    ]
+    for label, change in blocked_mutations:
+        check(f"TC-IO-08 refused: {label}", read(tc45, json.dumps(mutated(blocked, change)), hid, eng), refused)
+    # the fee check needs the projection's fee: with a 2.5% fee whose minimum is £10,000 the same result is a wrong fee
+    other = mutated(tc45, setter(["platform_fee", "minimum"], "1000000"))
+    check("TC-CLS-05 result for an older projection (hash) refused", read(other, json.dumps(expected), hid, eng), refused)
+    other_result = mutated(expected, setter(["projection_hash"], oracle.projection_hash(other)))
+    check("platform fee from the projection's config: £4,900 against a £10,000 minimum refused", read(other, json.dumps(other_result), hid, eng), refused)
+
+    # --- projection op (PRD §5.7, SCHEMA projection): scenario S2 worked by hand
+    s2 = run_projection(S2_DEAL, S2_PEOPLE)
+    check("projection S2: ok", s2["ok"], True)
+    check("projection S2: sorted by join_seq, only referenced people, decisions and terms", s2["projection"]["participants"], S2_PARTICIPANTS)
+    check("projection S2: whole projection", s2["projection"], S2_PROJECTION)
+    check("projection S2: bookkeeping (empty email omitted)", s2["bookkeeping"], S2_BOOKKEEPING)
+    check("projection S2: hash is format §4 of the projection", s2["projection_hash"], oracle.projection_hash(S2_PROJECTION))
+    s2_result = mutated(S2_RESULT, setter(["projection_hash"], s2["projection_hash"]))
+    check("read_result S2: accepted, cash used T + own fee", read(s2["projection"], json.dumps(s2_result), "ho_S2"), {"id": "r", "ok": True, "can_close": True, "cash_used": S2_CASH_USED})
+    s2_mutations = [
+        ("withdrawn row with a refund", setter(["participants", 1, "refund"], "0")),
+        ("withdrawn row with another exclusion", setter(["participants", 1, "exclusion"], "no-funds")),
+        ("withdrawn row marked allocated", lambda d: d["participants"].__setitem__(1, S2_RESULT["participants"][0] | {"id": "p2"})),
+        ("excluded allocating person with not-in-allocation", lambda d: d["participants"].__setitem__(2, {"id": "p3", "allocated": False, "exclusion": "not-in-allocation"})),
+        ("excluded allocating person with an unknown exclusion", setter(["participants", 2, "exclusion"], "absent")),
+        ("excluded refund not the allocation_amount", lambda d: (d["participants"][2].update(refund="1"), d["totals"].update(refunds="2"))),
+        ("excluded without a refund", setter(["participants", 2, "refund"], DELETE)),
+        ("excluded with a target", setter(["participants", 2, "target"], "0")),
+        ("company pays but a share is taken", lambda d: d["participants"][0].update(platform_fee_share="1", invested="99999")),
+        ("company_fees 0 when the company pays", lambda d: d["totals"].update(company_fees="0", wire="200001")),
+        ("lead_invoice set instead", lambda d: d["totals"].update(company_fees="0", lead_invoice="5000", wire="200001")),
+        ("platform_fee missing although the projection has one", setter(["totals", "platform_fee"], DELETE)),
+        ("micro_shares one short", setter(["participants", 3, "micro_shares"], "800007999")),
+        ("refund of the rounding penny dropped", lambda d: (d["participants"][3].update(refund="0"), d["totals"].update(refunds="0"))),
+        ("T 0 for an allocated person", lambda d: d["participants"].__setitem__(
+            0, {"id": "p4", "allocated": True, "exclusion": None, "target": "0", "own_fee": "4000", "platform_fee_share": "0", "invested": "0", "refund": "100000", "micro_shares": "0"})),
+    ]
+    for label, change in s2_mutations:
+        check(f"TC-IO-08 S2 refused: {label}", read(s2["projection"], json.dumps(mutated(s2_result, change)), "ho_S2"), refused)
+    # I < 1 with everything else consistent: investors pay a fee equal to T (also blocked by the fee rule)
+    s3 = run_projection(S3_DEAL, S3_PEOPLE)
+    check("projection S3: convertible, no price, no cap, no platform fee", {k: v for k, v in s3["projection"].items() if k != "participants"},
+          {"currency": "GBP", "instrument": "convertible", "minimum": "0", "deal_fees": []})
+    check("projection S3: fixed fee deducted terms", s3["projection"]["participants"][0]["terms"],
+          {"fee_mode": "deducted", "fee": {"kind": "fixed", "amount": "25000"}, "carry_bps": "1500"})
+    s3_result = mutated(S3_RESULT, setter(["projection_hash"], s3["projection_hash"]))
+    check("read_result S3: non-equity, no platform fee: accepted", read(s3["projection"], json.dumps(s3_result), "ho_S3"),
+          {"id": "r", "ok": True, "can_close": True, "cash_used": ["1000000"]})
+    for label, change in [
+        ("micro_shares present for a convertible", setter(["participants", 0, "micro_shares"], "1")),
+        ("I not T - S (totals following I)", lambda d: d["participants"][0].update(invested="974999") or d["totals"].update(invested="974999", wire="974999")),
+        ("platform_fee in totals with no platform fee", lambda d: d["totals"].update(platform_fee="0", platform_fee_payer="investors")),
+        ("a share with no platform fee", lambda d: d["participants"][0].update(platform_fee_share="1", invested="974999") or d["totals"].update(invested="974999", wire="974999")),
+        ("own fee as a 2.5% instead of the fixed £250", lambda d: d["participants"][0].update(target="975610", own_fee="24390", invested="975610") or d["totals"].update(invested="975610", investor_fees="24390", wire="975610")),
+    ]:
+        check(f"TC-IO-08 S3 refused: {label}", read(s3["projection"], json.dumps(mutated(s3_result, change)), "ho_S3"), refused)
+    # the cap (tech design §8.1 check 4, PRD C-FEE-2): allocated T summed must not exceed it; S3 has no cap and passes above
+    for cap, want, label in [(975_000, {"id": "r", "ok": True, "can_close": True, "cash_used": ["1000000"]}, "allocated T equal to the cap: accepted"),
+                             (974_999, refused, "refused: allocated T one minor unit above the cap")]:
+        capped = run_projection({**S3_DEAL, "cap_minor": str(cap)}, S3_PEOPLE)
+        check(f"projection S3 with cap {cap}: cap carried", capped["projection"].get("cap"), str(cap))
+        capped_result = mutated(S3_RESULT, setter(["projection_hash"], capped["projection_hash"]))
+        check(f"TC-IO-08 S3 {label}", read(capped["projection"], json.dumps(capped_result), "ho_S3"), want)
+    # I < 1: investors pay a flat fee equal to T -> S = T, I = 0
+    s4 = run_projection(deal(cfg=flat(1_000_000)), [person("r1", 1)])
+    s4_result = {"format": "goten.allocation-result/1", "handoff_id": "ho_S4", "engine": "goten-rules/0.9", "projection_hash": s4["projection_hash"],
+                 "can_close": True, "blockers": [],
+                 "participants": [{"id": "r1", "allocated": True, "exclusion": None, "target": "1000000", "own_fee": "0", "platform_fee_share": "1000000",
+                                   "invested": "0", "refund": "0", "micro_shares": "0"}],
+                 "totals": {"received": "1000000", "invested": "0", "investor_fees": "0", "platform_fee": "1000000", "platform_fee_payer": "investors",
+                            "refunds": "0", "company_fees": "0", "lead_invoice": "0", "wire": "0"}, "deal_fees": []}
+    check("TC-FEE-15 refused: I < 1 (fee equals T)", read(s4["projection"], json.dumps(s4_result), "ho_S4"), refused)
+    check("TC-FEE-15 the blocked report for it is accepted",
+          read(s4["projection"], json.dumps({k: s4_result[k] for k in ("format", "handoff_id", "engine", "projection_hash")} | {"can_close": False, "blockers": [{"code": "platform-fee-exceeds", "ids": ["r1"]}]}), "ho_S4")["can_close"], False)
+
+    # --- TC-IO-04: N above D enters as D; refunding the over-payment keeps the hash; N below D changes it
+    def h(n, d=1_000_000, **kw):
+        return run_projection(deal(), [person("a", 1, c=1_000_000, d=d, n=n, **kw)])["projection_hash"]
+
+    def amount(n, d=1_000_000):
+        return run_projection(deal(), [person("a", 1, c=1_000_000, d=d, n=n)])["projection"]["participants"][0]["allocation_amount"]
+
+    check("TC-IO-04 N £11,000, D £10,000 -> allocation £10,000", amount(1_100_000), "1000000")
+    check("TC-IO-04 N £11,000, D £11,000 -> allocation £11,000", amount(1_100_000, d=1_100_000), "1100000")
+    check("TC-IO-04 D £10,000 vs £11,000: hashes differ", h(1_100_000) != h(1_100_000, d=1_100_000), True)
+    check("TC-IO-04 over-payment refunded (N £11,000 -> £10,000): hash unchanged", h(1_100_000), h(1_000_000))
+    check("TC-IO-04 N £9,000: hash changes", h(1_100_000) != h(900_000), True)
+    check("TC-CLS-05 carry changed, same money: hash changes", h(1_000_000) != h(1_000_000, carry=2_000), True)
+    check("bookkeeping outside the hash: a new name keeps it", h(1_000_000), h(1_000_000, name="Someone Else"))
+
+    # --- projection refusals (SCHEMA projection list, TC-IO-09), each one alone on a valid base
+    base_people = [person("a", 1), person("b", 2, outcome="withdrawn", n=0)]
+    check("projection base is ok", run_projection(deal(), base_people)["ok"], True)
+    check("projection: empty people is ok with no participants", run_projection(deal(), [])["projection"]["participants"], [])
+    nope = {"id": "p", "ok": False}
+    utf16_256 = "\U0001F600" * 10 + "a" * 236
+    refusals = [
+        ("TC-IO-09 N < 0", deal(), [person("a", 1, n=-1)]),
+        ("TC-IO-09 N < 0 for a withdrawn person", deal(), [person("a", 1), person("b", 2, outcome="withdrawn", n=-1)]),
+        ("TC-IO-09 an open closing decision (active, not allocating)", deal(), [person("a", 1, allocates=False)]),
+        ("TC-IO-09 deal cancelled", deal(), [person("a", 1, outcome="deal_cancelled", n=0)]),
+        ("deal cancelled: only cancelled and withdrawn people sent", deal(),
+         [person("a", 1, outcome="deal_cancelled", n=500), person("b", 2, outcome="withdrawn", n=0), person("c", 3, outcome="deal_cancelled", n=0)]),
+        ("deal cancelled: the only active person is not referenced (not sent)", deal(),
+         [person("a", 1, outcome="deal_cancelled", n=0), person("z", 2, referenced=False)]),
+        ("cancelled person sent with N < 0 beside an active one", deal(), [person("a", 1, outcome="deal_cancelled", n=-1), person("b", 2)]),
+        ("TC-IO-09 501 people", deal(), [person(f"p{i}", i) for i in range(501)]),
+        ("currency CHF", deal(currency="CHF"), base_people),
+        ("currency lower case gbp", deal(currency="gbp"), base_people),
+        ("TC-IO-09 equity with no price", deal(price=None), base_people),
+        ("equity price 0", deal(price=0), base_people),
+        ("TC-IO-09 TC-CLS-07 equity placeholder price", deal(price=1_000_000, placeholder=True), base_people),
+        ("cap 0", deal(cap=0), base_people),
+        ("negative minimum", deal(minimum=-1), base_people),
+        ("invalid config (min above max)", deal(cfg=config(low=2, high=1)), base_people),
+        ("invalid config (rate above 10000)", deal(cfg=config(rate=10_001)), base_people),
+        ("TC-IO-09 id of 41 characters", deal(), [person("x" * 41, 1)]),
+        ("id with a space", deal(), [person("a b", 1)]),
+        ("id with non-ASCII", deal(), [person("é", 1)]),
+        ("TC-IO-09 name of 257 UTF-16 units", deal(), [person("a", 1, name=utf16_256 + "a")]),
+        ("empty name", deal(), [person("a", 1, name="")]),
+        ("TC-IO-09 email of 321", deal(), [person("a", 1, email="e" * 321)]),
+        ("lone surrogate in a name", deal(), [person("a", 1, name="Ada \ud800")]),
+        ("lone surrogate in an email", deal(), [person("a", 1, email="\udc00@example.com")]),
+        ("allocating person with C < 1", deal(), [person("a", 1, c=0, d=0)]),
+        ("allocating person with D < C", deal(), [person("a", 1, c=100, d=99)]),
+        ("carry 10001", deal(), [person("a", 1, carry=10_001)]),
+        ("carry -1", deal(), [person("a", 1, carry=-1)]),
+        ("carry not a whole number (a string)", deal(), [person("a", 1, carry="2000")]),
+    ]
+    for label, deal_, people in refusals:
+        check(f"projection refused: {label}", run_projection(deal_, people), nope)
+    accepted = [
+        ("500 people", deal(), [person(f"p{i}", i) for i in range(500)]),
+        ("TC-IO-07 name of exactly 256 UTF-16 units with emoji", deal(), [person("a", 1, name=utf16_256)]),
+        ("email of 320", deal(), [person("a", 1, email="e" * 320)]),
+        ("id of 40 printable ASCII", deal(), [person("!" * 20 + "~" * 20, 1)]),
+        ("non-equity with a placeholder flag and no price", deal(instrument="fund_units", price=None, placeholder=True), base_people),
+        ("unreferenced person with N < 0 and an open decision is not sent", deal(), base_people + [person("z", 9, n=-5, allocates=False, referenced=False)]),
+        ("TC-DRF-02a price £0.015 goes in unchanged", deal(price=15_000), base_people),
+        ("carry 10000", deal(), [person("a", 1, carry=10_000)]),
+        ("withdrawn person with carry -1 (not checked)", deal(), [person("a", 1), person("b", 2, outcome="withdrawn", n=0, carry=-1)]),
+        ("removed person with carry 10001 (not checked)", deal(), [person("a", 1), person("b", 2, outcome="removed", n=0, carry=10_001)]),
+        ("D = C allowed", deal(), [person("a", 1, c=5, d=5)]),
+    ]
+    for label, deal_, people in accepted:
+        check(f"projection accepted: {label}", run_projection(deal_, people)["ok"], True)
+    # R-CLS-06.1: after a payout on a cancelled deal some people are brought back to active; the rest stay deal_cancelled and go
+    # out as refund_closed with only id/order/status/decision, and in bookkeeping with their money held
+    restored = run_projection(deal(), [person("k2", 7, c=2_000_000), person("k1", 3, outcome="deal_cancelled", n=150_000, carry=99_999, c=0, d=0)])
+    check("R-CLS-06.1 restored deal: ok", restored["ok"], True)
+    check("R-CLS-06.1 restored deal: cancelled person out as refund_closed, in join order", restored["projection"]["participants"], [
+        {"id": "k1", "order": "1", "status": "deal_cancelled", "decision": "refund_closed"},
+        {"id": "k2", "order": "2", "status": "active", "decision": "allocate", "terms": {"fee_mode": "on_top", "fee": None, "carry_bps": "0"},
+         "commitment": "2000000", "cash_due": "2000000", "allocation_amount": "2000000", "scheme": "none"},
+    ])
+    check("R-CLS-06.1 restored deal: bookkeeping keeps the cancelled person's money held", restored["bookkeeping"], {"participants": [
+        {"id": "k1", "name": "Investor k1", "money_held": "150000"},
+        {"id": "k2", "name": "Investor k2", "money_held": "2000000"},
+    ]})
+    check("TC-DRF-02a price string", run_projection(deal(price=15_000), base_people)["projection"]["share_price_micros"], "15000")
+    full = run_projection(deal(cap=30_000_000, minimum=100_000, cfg=config(), payer="lead"), [person("a", 1, c=1_000_000, d=1_040_000, fee=pct(400, "on_top"), carry=2_000)])["projection"]
+    check("projection: cap, minimum and all six platform_fee fields", {k: full[k] for k in ("cap", "minimum", "platform_fee")},
+          {"cap": "30000000", "minimum": "100000", "platform_fee": {"rate_bps": "250", "minimum": "400000", "maximum": "2000000", "add_on_threshold": "500000000", "add_on_rate_bps": "10", "payer": "lead"}})
+    closed = [person(f"c{i}", i, outcome=o, n=0) for i, o in enumerate(("removed", "rejected_kyc", "excluded_at_close"))]
+    check("projection: removed / rejected_kyc / excluded_at_close are refund_closed",
+          [(p["status"], p["decision"]) for p in run_projection(deal(), closed)["projection"]["participants"]],
+          [("removed", "refund_closed"), ("rejected_kyc", "refund_closed"), ("excluded_at_close", "refund_closed")])
+    check("projection: a non-allocate row has only four fields", run_projection(deal(), base_people)["projection"]["participants"][1], {"id": "b", "order": "2", "status": "withdrawn", "decision": "refund_withdrawn"})
+    check_rejected("projection unknown instrument", json.dumps({"cases": [{"id": "x", "op": "projection", "deal": deal(instrument="bond"), "people": []}]}))
+    check_rejected("projection two people with the same join_seq", json.dumps({"cases": [{"id": "x", "op": "projection", "deal": deal(), "people": [person("a", 1), person("b", 1)]}]}))
+    check_rejected("read_result result_text not a string", '{"cases":[{"id":"x","op":"read_result","projection":{},"handoff_id":"h","engine":"e","result_text":null}]}')
 
 
 def main():
@@ -718,13 +1325,15 @@ def main():
             check(label + " (sums to the allocation)", sum(scaled), allocation)
         check(label, oracle.run_case(case), expected)
 
-    for label, outcome, d, allocated, rows in SEQ_CASES:
+    for label, outcome, d, given, rows in SEQ_CASES:
+        allocated, settled = (None, False) if given is None else given
         case = {
             "id": "m",
             "op": "money_sequence",
             "outcome": outcome,
             "due_minor": str(d),
             "allocated_cash_minor": None if allocated is None else str(allocated),
+            "settled": settled,
             "events": [event for event, _ in rows],
         }
         steps = oracle.run_case(case)["steps"]
@@ -748,16 +1357,36 @@ def main():
     check_rejected("lead_fee with negative E", '{"cases":[{"id":"x","op":"lead_fee","effective_minor":"-1","fee":{"kind":"none"}}]}')
     check_rejected("scale_back with negative T", '{"cases":[{"id":"x","op":"scale_back","allocation_minor":"1","entries":[{"id":"a","invest_minor":"-1"}]}]}')
     check_rejected(
+        "money_sequence without settled",
+        '{"cases":[{"id":"x","op":"money_sequence","outcome":"active","due_minor":"1","allocated_cash_minor":null,"events":[]}]}',
+    )
+    check_rejected(
+        "money_sequence settled not a boolean (string)",
+        '{"cases":[{"id":"x","op":"money_sequence","outcome":"active","due_minor":"1","allocated_cash_minor":"1","settled":"true","events":[]}]}',
+    )
+    check_rejected(
+        "money_sequence settled not a boolean (1)",
+        '{"cases":[{"id":"x","op":"money_sequence","outcome":"active","due_minor":"1","allocated_cash_minor":"1","settled":1,"events":[]}]}',
+    )
+    check_rejected(
+        "money_sequence settled null",
+        '{"cases":[{"id":"x","op":"money_sequence","outcome":"active","due_minor":"1","allocated_cash_minor":"1","settled":null,"events":[]}]}',
+    )
+    check_rejected(
+        "money_sequence settled true with allocated cash null",
+        '{"cases":[{"id":"x","op":"money_sequence","outcome":"active","due_minor":"1","allocated_cash_minor":null,"settled":true,"events":[]}]}',
+    )
+    check_rejected(
         "money_sequence unknown outcome",
-        '{"cases":[{"id":"x","op":"money_sequence","outcome":"other","due_minor":"1","allocated_cash_minor":null,"events":[]}]}',
+        '{"cases":[{"id":"x","op":"money_sequence","outcome":"other","due_minor":"1","allocated_cash_minor":null,"settled":false,"events":[]}]}',
     )
     check_rejected(
         "money_sequence unknown event kind",
-        '{"cases":[{"id":"x","op":"money_sequence","outcome":"active","due_minor":"1","allocated_cash_minor":null,"events":[{"kind":"teleport"}]}]}',
+        '{"cases":[{"id":"x","op":"money_sequence","outcome":"active","due_minor":"1","allocated_cash_minor":null,"settled":false,"events":[{"kind":"teleport"}]}]}',
     )
     check_rejected(
         "money_sequence refund id used twice",
-        '{"cases":[{"id":"x","op":"money_sequence","outcome":"withdrawn","due_minor":"1","allocated_cash_minor":null,"events":['
+        '{"cases":[{"id":"x","op":"money_sequence","outcome":"withdrawn","due_minor":"1","allocated_cash_minor":null,"settled":false,"events":['
         '{"kind":"receive","id":"a","amount_minor":"10"},{"kind":"approve_refund","id":"r","amount_minor":"1"},'
         '{"kind":"record_refund","refund":"r","id":null,"actual_minor":"1"},{"kind":"approve_refund","id":"r","amount_minor":"1"}]}]}',
     )
@@ -782,6 +1411,9 @@ def main():
         '"holders":[{"participation":"p","reference":"AB1","currency":"GBP"},{"participation":"p","reference":"AB2","currency":"GBP"}]}]}',
     )
     check_rejected("statement_match memo not a string", '{"cases":[{"id":"x","op":"statement_match","account_currency":"GBP","row_currency":null,"memo":null,"holders":[]}]}')
+
+    # --- D5
+    check_d5()
 
     print(f"\n{'FAILED: ' + str(failures) if failures else 'ALL PASS'}")
     return 1 if failures else 0

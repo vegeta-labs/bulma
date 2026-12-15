@@ -1,23 +1,30 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import argon2 from 'argon2'
 import type { FastifyInstance } from 'fastify'
+import type pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { FakeKyc, FakeOutbox, FakeScanner, FakeSignature, LocalStorage, MemoryStorage, selectAdapters, type Mailer } from '../adapters/index.ts'
 import { parsePack, type RegimePack } from '../lib/regimePack.ts'
 import { codeAt, stepOf } from '../lib/totp.ts'
 import { appendAudit, chainHead, checkHead, verifyAudit } from '../store/audit.ts'
 import { tx } from '../store/db.ts'
-import { ensureInstance, readBuiltInPacks } from '../store/packs.ts'
+import { ensureInstance, insertPack, packSha256, readBuiltInPacks } from '../store/packs.ts'
 import { migrate } from '../store/migrate.ts'
 import { createTestDb, PASSWORDS, TEST_URL, type TestDb } from '../store/testdb.ts'
 import { bootstrapAdmin, createUser, grantRole } from './auth.ts'
+import { packChanges } from './requests.ts'
 import { ACCOUNTABLE_LABEL, buildServer, CSP, PACK_FORMAT_PASSED, parseTrustProxy, SANDBOX_BANNER, SWITCH_WARNING } from './app.ts'
 
 let t: TestDb
+/** Codex r5 T10: true once some request waits on `holder` itself (`pg_blocking_pids`), not on any lock at all. */
+const blockedOn = async (holder: pg.ClientBase) => {
+  const pid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid
+  return (await t.owner.query<{ b: boolean }>('SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND $1::int = ANY(pg_blocking_pids(pid))) AS b', [pid])).rows[0]!.b
+}
 let app: FastifyInstance
 const paymentDir = mkdtempSync(join(tmpdir(), 'bulma-pay-'))
 const paymentFile = join(paymentDir, 'payment.json')
@@ -211,22 +218,25 @@ describe('sign-in and sessions', () => {
   it('a session ending while the password change waits for the row stops it; so does one expiring during a wait', async () => {
     const p = await person('queued.password@example.test', [])
     const hold = await t.owner.connect()
-    const waiting = async () => {
+    // Codex r6 U8: each phase waits on its own holder
+    const waiting = async (holder: pg.ClientBase) => {
       for (let i = 0; i < 200; i++) {
-        const w = await t.owner.query("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()")
-        if (w.rowCount) return
+        if (await blockedOn(holder)) return
         await new Promise((r) => setTimeout(r, 10))
       }
+      throw new Error('the change never waited')
     }
     try {
       await hold.query('BEGIN')
       await hold.query('SELECT 1 FROM user_account WHERE id = $1 FOR UPDATE', [p.id])
       const pending = passwordFrom('10.3.0.4', p, PW, 'never-becomes-the-password')
-      await waiting()
+      await waiting(hold)
       await t.owner.query('DELETE FROM app_session WHERE user_id = $1', [p.id])
       await hold.query('COMMIT')
       expect((await pending).statusCode).toBe(400)
     } finally {
+      // a failed wait leaves the transaction open: never hand it back to the pool that way
+      await hold.query('ROLLBACK').catch(() => undefined)
       hold.release()
     }
     expect((await signIn('queued.password@example.test', PW)).id).toBe(p.id)
@@ -238,13 +248,14 @@ describe('sign-in and sessions', () => {
       await h2.query('SELECT 1 FROM instance_profile WHERE id = 1 FOR UPDATE')
       await t.owner.query("UPDATE app_session SET expires_at = now() + interval '700 milliseconds' WHERE user_id = $1", [a.id])
       const pending = call('POST', '/api/fee-config', a, { rate_bps: 1, min_minor: '0', max_minor: '0', surcharge_threshold_minor: '0', surcharge_bps: 0 })
-      await waiting()
+      await waiting(h2)
       await new Promise((r) => setTimeout(r, 900))
       await h2.query('COMMIT')
       const r = await pending
       expect(r.statusCode).toBe(409)
       expect(r.json().error).toMatch(/session has ended/)
     } finally {
+      await h2.query('ROLLBACK').catch(() => undefined)
       h2.release()
     }
     expect((await t.owner.query('SELECT 1 FROM fee_config')).rowCount).toBe(0)
@@ -286,7 +297,7 @@ describe('routes', () => {
   it('TC-AUTHZ-07 every route has a gate, and only the listed ones are public', async () => {
     const a = app as FastifyInstance & { routeTable: Array<{ url: string; gate: string }> }
     expect(a.routeTable.length).toBeGreaterThan(10)
-    expect(new Set(a.routeTable.filter((r) => r.gate === 'public').map((r) => r.url))).toEqual(new Set(['/api/health', '/api/instance/notice', '/api/login', '/api/register', '/api/verify-email', '/api/password/forgot', '/api/password/reset', '/api/account/email/confirm', '/api/party-links/confirm', '/api/kyc/webhook/:provider', '/api/investee/view', '/api/investee/files', '/api/investee/files/remove', '/api/investee/submit', '/api/invite/open', '/api/invite/pending', '/api/instructions/verify', '/api/complaints/channel']))
+    expect(new Set(a.routeTable.filter((r) => r.gate === 'public').map((r) => r.url))).toEqual(new Set(['/api/health', '/api/instance/notice', '/api/login', '/api/register', '/api/verify-email', '/api/password/forgot', '/api/password/reset', '/api/account/email/confirm', '/api/party-links/confirm', '/api/kyc/webhook/:provider', '/api/investee/view', '/api/investee/files', '/api/investee/files/remove', '/api/investee/submit', '/api/controller/view', '/api/controller/files', '/api/controller/files/remove', '/api/controller/submit', '/api/invite/open', '/api/invite/pending', '/api/instructions/verify', '/api/complaints/channel']))
   })
   it('the static route serves the page, refuses a path outside its folder and never answers for the API', async () => {
     const web = mkdtempSync(join(tmpdir(), 'bulma-web-'))
@@ -482,7 +493,7 @@ describe('switching to the real mode', () => {
     second = await person('second@example.test', ['admin', 'approver'])
     const req = (await call('POST', '/api/requests/pack-activate', first, { pack_id: packId })).json().id
     const shown = (await call('GET', '/api/requests', second)).json().requests.find((r: { id: string }) => r.id === req)
-    expect(JSON.stringify(shown.details)).toContain('operator-pack version 2')
+    expect(JSON.stringify(shown.details)).toContain('operator-pack version 3')
     // the wording itself is shown, and the whole pack can be read
     expect(JSON.stringify(shown.details)).toContain('Operator wording for commitment_effect.')
     expect(JSON.stringify(shown.details)).toContain('Changed text commitment_effect/default')
@@ -761,8 +772,8 @@ describe('switching to the real mode', () => {
         await hold.query('SELECT 1 FROM instance_profile WHERE id = 1 FOR UPDATE')
         const pending = call('POST', url, late, body)
         for (let i = 0; i < 200; i++) {
-          const w = await t.owner.query("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%instance_profile%'")
-          if (w.rowCount) break
+          if (await blockedOn(hold)) break
+          if (i === 199) throw new Error('the change never waited')
           await new Promise((r) => setTimeout(r, 10))
         }
         await hold.query('DELETE FROM role_grant WHERE user_id = $1', [late.id])
@@ -771,6 +782,7 @@ describe('switching to the real mode', () => {
         expect(r.statusCode, url).toBe(409)
         expect(r.json().error, url).toMatch(/Only an admin/)
       } finally {
+        await hold.query('ROLLBACK').catch(() => undefined)
         hold.release()
       }
     }
@@ -786,8 +798,8 @@ describe('switching to the real mode', () => {
       await hold.query('SELECT 1 FROM instance_profile WHERE id = 1 FOR UPDATE')
       const pending = call('POST', '/api/fee-config', admin2, { rate_bps: 1, min_minor: '0', max_minor: '0', surcharge_threshold_minor: '0', surcharge_bps: 0 })
       for (let i = 0; i < 200; i++) {
-        const w = await t.owner.query("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%instance_profile%' AND pid <> pg_backend_pid()")
-        if (w.rowCount) break
+        if (await blockedOn(hold)) break
+        if (i === 199) throw new Error('the change never waited')
         await new Promise((r) => setTimeout(r, 10))
       }
       await t.owner.query('UPDATE user_account SET credential_version = credential_version + 1 WHERE id = $1', [admin2.id])
@@ -796,6 +808,7 @@ describe('switching to the real mode', () => {
       expect(r.statusCode).toBe(409)
       expect(r.json().error).toMatch(/session has ended/)
     } finally {
+      await hold.query('ROLLBACK').catch(() => undefined)
       hold.release()
     }
     expect((await t.owner.query('SELECT 1 FROM fee_config')).rowCount).toBe(0)
@@ -841,7 +854,7 @@ describe('audit', () => {
       expect(x.software_version).toBe(pkg.version)
       // only the first start's own pack records come before any pack is active
       if (x.action === 'pack.added' && x.actor_id === 'system') continue
-      expect(x.pack_version).toMatch(/^(uk-fpo-template|operator-pack|sly-pack|hidden-panel)@2$/)
+      expect(x.pack_version).toMatch(/^(uk-fpo-template|operator-pack|sly-pack|hidden-panel)@3$/)
     }
     expect((await call('GET', '/api/audit/recent?limit=0', first)).statusCode).toBe(400)
     expect((await call('GET', '/api/audit/recent?limit=abc', first)).statusCode).toBe(400)
@@ -937,6 +950,40 @@ describe('start-up', () => {
     writeFileSync(join(dir, 'a', 'pack.json'), JSON.stringify({ ...p, terminal_can_see_promotion: true }))
     await expect(ensureInstance(t.app, t.keyring, dir)).rejects.toThrow(/does not load/)
     expect(parsePack(p).pack).not.toBeNull()
+  })
+  it('TC-OP-04 an instance of 0.1.0 or 0.2.0 starts on this version: its packs stay stored and active, the new versions are added beside them', async () => {
+    // the packs exactly as those releases stored them (fixtures/packs/released-v2.json), and the hashes their databases hold
+    const released = (JSON.parse(readFileSync('fixtures/packs/released-v2.json', 'utf8')) as string[]).map((x) => JSON.parse(x) as RegimePack)
+    expect(released.map((p) => [p.key, p.version, packSha256(p)])).toEqual([
+      ['uk-cobs-template', 2, '1b8b80b7f489ca3512da563e4522454a29d55de5c9c2fbd7f4cc307cbfe08a53'],
+      ['uk-fpo-template', 2, 'f70e83f7ca6a3d66235ef48aa936e0bc65cd0a20a434fd00cd435ac2147300b4'],
+    ])
+    const old = await createTestDb()
+    try {
+      await old.owner.query('TRUNCATE regime_pack CASCADE')
+      const ids = await tx(old.app, async (c) => [await insertPack(c, released[0]!, { builtIn: true, by: null }), await insertPack(c, released[1]!, { builtIn: true, by: null })])
+      await old.owner.query('INSERT INTO instance_profile (id, active_pack_id) VALUES (1, $1)', [ids[1]])
+      await ensureInstance(old.app, old.keyring)
+      expect((await old.owner.query('SELECT active_pack_id FROM instance_profile')).rows).toEqual([{ active_pack_id: ids[1] }])
+      const stored = (await old.owner.query<{ key: string; version: number }>('SELECT key, version FROM regime_pack ORDER BY key, version')).rows
+      for (const p of [...released, ...readBuiltInPacks()]) expect(stored).toContainEqual({ key: p.key, version: p.version })
+    } finally {
+      await old.drop()
+    }
+    // an approver who moves from the old version to the new one reads the settings it brings
+    const next = readBuiltInPacks().find((p) => p.key === 'uk-fpo-template')!
+    expect(packChanges(released[1]!, next).map((d) => d.label)).toEqual(['Changed setting closing_tasks', 'Changed setting show_price_before_close'])
+    // and one who goes back to it reads that those settings fall to the defaults
+    expect(packChanges(next, released[1]!)).toEqual(
+      ['closing_tasks', 'show_price_before_close'].map((k) => ({ label: `Changed setting ${k}`, value: "Not in this pack: the software's default applies." })),
+    )
+  })
+  it('TC-OP-04 a shipped pack version never changes: other content, or a new default in the pack format, needs a new version', () => {
+    // a changed hash here stops the start of every instance that stored that version: raise `version` in pack.json and replace its line here
+    expect(Object.fromEntries(readBuiltInPacks().map((p) => [`${p.key}@${p.version}`, packSha256(p)]))).toEqual({
+      'uk-cobs-template@3': '3c84b45de91111e7c940de3d60f2404ccba7affb462c099d38e7b895f0e14413',
+      'uk-fpo-template@3': '2d565c23b542e0dd74d5ebf78c2e666e62ba35b00a75cc5a0462b36424d31197',
+    })
   })
   it('roles-only prepares a fresh server without touching the schema', async () => {
     const fresh = await createTestDb()

@@ -40,13 +40,18 @@ export interface Position {
   due: bigint
 }
 
-/** From `settled` on, refunds follow the confirmed allocation: the cash it used is passed in (C-FEE-4). */
+/**
+ * C-FEE-4 after the final amounts are confirmed: the refund owed follows the cash the allocation used (passed in), but until
+ * `settled` an approval may still take no more than N − E − H, so money within D is never refunded before the payout.
+ */
 export interface Settlement {
+  /** A valid final confirmation (R-CLS-04); `settled` implies it. */
+  confirmed: boolean
   settled: boolean
   allocatedCash: bigint
 }
 
-export const NOT_SETTLED: Settlement = { settled: false, allocatedCash: 0n }
+export const NOT_SETTLED: Settlement = { confirmed: false, settled: false, allocatedCash: 0n }
 export const EMPTY_LEDGER: Ledger = { receipts: [], refunds: [] }
 
 const sum = (xs: bigint[]) => xs.reduce((a, b) => a + b, 0n)
@@ -69,11 +74,19 @@ export interface Figures {
   usable: bigint
   /** H: max(0, N − E − R) for `rejected_kyc`, else 0. */
   hold: bigint
-  /** The one refund obligation (待退款); null when N < 0. */
+  /** The one refund obligation (待退款); null when N < 0. After confirming, N − cash the allocation used − H. */
   refundDue: bigint | null
+  /** The most a refund approval may be for now: before `settled`, also no more than N − E − H; 0 when N < 0. */
+  refundCap: bigint
   /** N < 0: the needs-check overlay (§5.2); no allocation, no new instructions, no refund approval. */
   needsCheck: boolean
 }
+
+/**
+ * C-FEE-4 once the final amounts are confirmed: the refund due in all is N − the cash the allocation used − H, never below 0.
+ * Goten's own refund is only the part of min(N, D) the allocation did not use; money above D is owed back as well (Codex r1 #7).
+ */
+export const refundDueAfter = (onHand: bigint, allocatedCash: bigint, hold: bigint) => max0(onHand - allocatedCash - hold)
 
 /** C-FEE-4 for one participation, worked out from the rows every time; nothing here is a stored balance. */
 export function figures(l: Ledger, p: Position, s: Settlement = NOT_SETTLED): Figures {
@@ -88,7 +101,9 @@ export function figures(l: Ledger, p: Position, s: Settlement = NOT_SETTLED): Fi
   const usable = released - occupied
   const hold = p.outcome === 'rejected_kyc' ? max0(onHand - effective - usable) : 0n
   const needsCheck = onHand < 0n
-  const used = s.settled ? s.allocatedCash : effective
+  const used = s.confirmed || s.settled ? s.allocatedCash : effective
+  const refundDue = needsCheck ? null : refundDueAfter(onHand, used, hold)
+  const beforePayout = max0(onHand - effective - hold)
   return {
     received,
     refunded,
@@ -99,7 +114,8 @@ export function figures(l: Ledger, p: Position, s: Settlement = NOT_SETTLED): Fi
     occupied,
     usable,
     hold,
-    refundDue: needsCheck ? null : max0(onHand - used - hold),
+    refundDue,
+    refundCap: refundDue === null ? 0n : s.settled || refundDue < beforePayout ? refundDue : beforePayout,
     needsCheck,
   }
 }
@@ -127,12 +143,12 @@ const refuse = (reason: string): Applied => ({ ok: false, reason })
 /** The most that may be moved off this participation now (R-OPS-04, R-KYC-02.1): cash not used by a confirmed allocation, not held. */
 export function movable(l: Ledger, p: Position, s: Settlement = NOT_SETTLED): bigint {
   const f = figures(l, p, s)
-  return max0(f.onHand - (s.settled ? s.allocatedCash : 0n) - f.hold)
+  return max0(f.onHand - (s.confirmed || s.settled ? s.allocatedCash : 0n) - f.hold)
 }
 
 /** The most a refund approval may be for now (R-OPS-05, C-FEE-4); 0 under the needs-check overlay. */
 export function refundCap(l: Ledger, p: Position, s: Settlement = NOT_SETTLED): bigint {
-  return figures(l, p, s).refundDue ?? 0n
+  return figures(l, p, s).refundCap
 }
 
 /**
@@ -173,7 +189,15 @@ export function applyMoney(l: Ledger, e: MoneyEvent, p: Position, s: Settlement 
       if (!r || r.reversed) return refuse('No such receipt to move.')
       if (e.amount < 1n || e.amount > r.amount) return refuse('The amount to move must be above 0 and no more than the receipt.')
       if (before.needsCheck) return refuse('This person’s money needs checking first.')
-      if (e.amount > movable(l, p, s)) return refuse('That is more than the money free to move.')
+      if (e.amount > movable(l, p, s)) {
+        // R-OPS-04: name the way out when it is the confirmed allocation that holds the money here
+        if (e.amount > max0(before.onHand - before.hold)) return refuse('That is more than the money free to move.')
+        return refuse(
+          s.settled
+            ? 'That is more than the money free to move: the confirmed allocation used it and it went to the company.'
+            : 'That is more than the money free to move: the confirmed allocation uses it. It can move once that confirmation ends, for example when a reviewer sends the deal back to live.',
+        )
+      }
       if (p.outcome === 'rejected_kyc' && e.amount > r.released) return refuse('Held money cannot be moved before a release decision.')
       // a part move takes the released part first (C-FEE-4)
       r.released -= min(r.released, e.amount)
@@ -197,6 +221,8 @@ export function applyMoney(l: Ledger, e: MoneyEvent, p: Position, s: Settlement 
       if (next.refunds.some(inFlight)) return refuse('Another refund for this person is already in progress.')
       if (e.amount < 1n) return refuse('The refund must be above 0.')
       if (e.amount > (before.refundDue ?? 0n)) return refuse('The refund is more than the amount due back.')
+      // C-FEE-4: what the confirmed allocation does not use goes back only from `settled` on (scale-back, rounding)
+      if (e.amount > before.refundCap) return refuse('Until the deal is settled, only money above the amount to pay can be refunded; the rest goes back once it is settled.')
       next.refunds.push({ id: e.id, state: 'approved', approved: e.amount, actual: null, occupied: min(max0(before.usable), e.amount) })
       break
     }
@@ -434,12 +460,13 @@ export function acceptProposalRefusal(i: { onHand: bigint; current: bigint; prop
 
 /**
  * R-OPS-05, PRD §5.1 table: why money is due back. One obligation per person (C-FEE-4); the reason changes only as history.
- * From `settled` on an active person's refund is what the confirmed allocation did not use (scale-back, rounding, late money).
+ * Once the final amounts are confirmed an active person's refund is what the allocation did not use (scale-back, rounding, late money).
  */
 export type RefundReason = 'overpaid' | 'after_allocation' | 'withdrawn' | 'removed' | 'deal_cancelled' | 'released' | 'excluded_at_close'
 
-export function refundReason(outcome: Outcome, settled: boolean): RefundReason {
-  if (outcome === 'active') return settled ? 'after_allocation' : 'overpaid'
+/** `allocated`: the final amounts are confirmed (or the deal is settled), so an active person's refund follows the allocation. */
+export function refundReason(outcome: Outcome, allocated: boolean): RefundReason {
+  if (outcome === 'active') return allocated ? 'after_allocation' : 'overpaid'
   if (outcome === 'rejected_kyc') return 'released'
   return outcome
 }

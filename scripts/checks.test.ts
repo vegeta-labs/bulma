@@ -8,6 +8,9 @@ import { mutantsOf, newMutants, picks, testBlocks, touchedTests } from './mutati
 import { findings, loadNames, NAMES_FILE } from './check-identity.mjs'
 // @ts-expect-error plain script
 import { isDevOnly } from './public-files.mjs'
+import { DEAL_EVENTS } from '../src/lib/dealState.ts'
+import { LIFE_EVENTS } from '../src/lib/dealLife.ts'
+import { EVENT_WORDS } from '../src/web/DealShared.tsx'
 
 const read = (p: string) => readFileSync(p, 'utf8')
 
@@ -47,6 +50,10 @@ describe('documents', () => {
     for (const p of ['README.md', 'docs/en/README.md', 'docs/en/RELEASE_NOTES.md', 'src/lib/gate.ts', 'scripts/oracle/SCHEMA.md', 'package.json']) {
       expect(isDevOnly(p), p).toBe(false)
     }
+  })
+  it('TC-CLS-01 / TC-CLS-08 / TC-CLS-10 every event a deal history can hold reads as words, never as a code', () => {
+    // the three written outside the two state machines: the payout (d5Payout) and a change to a live deal (d4Change)
+    for (const e of [...DEAL_EVENTS, ...LIFE_EVENTS, 'record_payout', 'change_applied', 'change_self_service']) expect(EVENT_WORDS[e], e).toMatch(/^[A-Z][a-z]*( |$)/)
   })
   it('TC-CMP-04 the release notes template has the three kinds of change; the upgrade guide covers backup, live deals and rollback', () => {
     const notes = read('docs/en/release-notes-template.md')

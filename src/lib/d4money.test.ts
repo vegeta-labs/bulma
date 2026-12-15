@@ -184,10 +184,21 @@ describe('C-FEE-4 refunds and money on hand', () => {
     const p = ACTIVE('200,000')
     const l = run(p, [rx('a', '200,000')])
     expect(figures(l, p).refundDue).toBe(0n)
-    const s: Settlement = { settled: true, allocatedCash: P('100,000') }
+    const s: Settlement = { confirmed: true, settled: true, allocatedCash: P('100,000') }
     expect(figures(l, p, s).refundDue).toBe(P('100,000'))
     expect(refused(l, approve('r', '100,000.01'), p, s)).toMatch(/more than/)
     expect(movable(l, p, s)).toBe(P('100,000'))
+  })
+  it('TC-OPS-03 cash a confirmed allocation uses cannot move before settled either; the refusal says how it can', () => {
+    const p = ACTIVE('10,000')
+    const l = run(p, [rx('a', '11,000')])
+    const confirmed: Settlement = { confirmed: true, settled: false, allocatedCash: P('10,000') }
+    expect(movable(l, p, confirmed)).toBe(P('1,000'))
+    expect(refused(l, { kind: 'move_out', receipt: 'a', amount: P('1,000.01') }, p, confirmed)).toMatch(/confirmed allocation uses it.*back to live/)
+    expect(refused(l, { kind: 'move_out', receipt: 'a', amount: P('1,000.01') }, p, { ...confirmed, settled: true })).toMatch(/went to the company/)
+    expect(refused(l, { kind: 'move_out', receipt: 'a', amount: P('1,000') }, p, confirmed)).toBeNull()
+    // not confirmed: all of it may move
+    expect(movable(l, p)).toBe(P('11,000'))
   })
 })
 

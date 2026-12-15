@@ -17,8 +17,9 @@ import {
   type Judgement,
 } from '../lib/change.ts'
 import { breakdown, changesInWords } from '../lib/dealSheet.ts'
+import type { DealState } from '../lib/dealState.ts'
 import { MAX_DUE_MINOR, type LinkFee } from '../lib/fees.ts'
-import type { Draft } from '../lib/draft.ts'
+import { addedGaps, type Draft, type Problem } from '../lib/draft.ts'
 import { canApproveDealContent, isInterestedParty, type DealParties } from '../lib/gate.ts'
 import { diffContent, stableJson, type FieldChange } from '../lib/snapshot.ts'
 import { appendAudit } from '../store/audit.ts'
@@ -38,13 +39,18 @@ export interface ChangeDeal {
   id: string
   lead_user: string
   syndicate_id: string | null
-  state: string
+  state: DealState
   draft: Draft
   public_code: string
   approved_version: number | null
   bound_floor_minor: string | null
+  /** The fee the deal is bound to: a change is judged by it, not by a newer version (Codex r4 S2). */
+  fee_config_id: string | null
   pack_id: string | null
 }
+
+/** Every read of a ChangeDeal takes these, so a change is judged by the same deal facts wherever it is shown or decided. */
+const CHANGE_DEAL_COLUMNS = 'id, lead_user, syndicate_id, state, draft, public_code, approved_version, bound_floor_minor, fee_config_id, pack_id'
 
 export interface ChangeDeps {
   db: Db
@@ -55,7 +61,7 @@ export interface ChangeDeps {
   leadTx: <T>(who: SessionUser, id: string, fn: (c: Tx, deal: ChangeDeal) => Promise<T>) => Promise<T>
   parseDraft: (body: unknown) => Draft
   /** What the draft still lacks or has wrong, as labels (R17). */
-  gaps: (c: Q, deal: ChangeDeal, draft: Draft) => Promise<string[]>
+  problems: (c: Q, deal: ChangeDeal, draft: Draft) => Promise<Problem[]>
   snapshotOf: (c: Q, dealId: string, draft: Draft) => Promise<{ snapshot: Record<string, unknown> }>
   expand: (c: Q, snapshot: Record<string, unknown>) => Promise<Record<string, unknown>>
   partiesOf: (c: Q, deal: ChangeDeal) => Promise<DealParties>
@@ -109,6 +115,7 @@ const NOT_FOUND = 'Not found.'
 const STAKE = 'You cannot decide on a change to a deal you lead, work on, receive carry from or invest in.'
 const CHANGED = 'This change is not the one you opened. Open it again.'
 const MOVED = 'The deal has changed since this was asked for. Withdraw it and ask again.'
+const nowWrong = (added: string[]) => `This change would now leave these wrong: ${added.join(', ')}. It can only be returned to the lead or withdrawn.`
 const ONE_OPEN = ONE_CHANGE_OPEN
 const sha = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
 const OPEN = "state IN ('submitted', 'reviewed')"
@@ -121,7 +128,7 @@ export function registerChanges(app: FastifyInstance, d: ChangeDeps) {
   const lockDeal = async (c: Q, id: string) =>
     (
       await c.query<ChangeDeal>(
-        'SELECT id, lead_user, syndicate_id, state, draft, public_code, approved_version, bound_floor_minor, pack_id FROM deal WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+        `SELECT ${CHANGE_DEAL_COLUMNS} FROM deal WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
         [id],
       )
     ).rows[0] ?? null
@@ -211,8 +218,15 @@ export function registerChanges(app: FastifyInstance, d: ChangeDeps) {
    * R-CHG-02, R-CMP-02, §5.3: the change takes effect. One transaction: the version investors see, the notices, the voided
    * instructions and the reconfirmations. A notice keeps the terms version, the signatures and the instructions.
    */
+  /** R17: what the change would bring that the deal in force does not have, judged now (`addedGaps`). */
+  const addedNow = async (c: Tx, deal: ChangeDeal, after: Draft) =>
+    addedGaps({ draft: deal.draft, problems: await d.problems(c, deal, deal.draft) }, { draft: after, problems: await d.problems(c, deal, after) })
+
   async function apply(c: Tx, deal: ChangeDeal, cr: ChangeRow, actor: string, approvedBy: string | null): Promise<number> {
     if (deal.approved_version !== cr.base_version) throw new Refused(MOVED)
+    // R17 again, on today's facts (Codex r3 R10): a check that depends on the day or the operator's settings may fail now
+    const added = await addedNow(c, deal, cr.proposed)
+    if (added.length) throw new Refused(nowWrong(added))
     const { c: cls, people } = await classifyNow(c, deal, cr.proposed)
     const j: Judgement = { verdict: cr.verdict ?? undefined, reason: cr.verdict_reason ?? undefined }
     const decision = decideChange(cls, deal.state as never, j)
@@ -501,9 +515,8 @@ export function registerChanges(app: FastifyInstance, d: ChangeDeps) {
       if ((await c.query(`SELECT 1 FROM change_request WHERE deal_id = $1 AND ${OPEN}`, [deal.id])).rowCount) throw new Refused(ONE_OPEN)
       // the syndicate and the lead's confirmations are not changed this way
       const after: Draft = { ...typed, basics: { ...typed.basics, syndicate: deal.draft.basics?.syndicate }, attestations: deal.draft.attestations }
-      // R17: a change may not leave a required field empty or wrong, unless it already was
-      const was = new Set(await d.gaps(c, deal, deal.draft))
-      const added = (await d.gaps(c, deal, after)).filter((g) => !was.has(g))
+      // R17: a change may not leave a required field empty or wrong, unless it already was and the change left it as it was
+      const added = await addedNow(c, deal, after)
       if (added.length) throw new Refused(`Fix these first: ${added.join(', ')}.`)
       const { c: cls } = await classifyNow(c, deal, after)
       const { snapshot } = await d.snapshotOf(c, deal.id, after)
@@ -630,7 +643,7 @@ export function registerChanges(app: FastifyInstance, d: ChangeDeps) {
     if (!cr || cr.self_service || (await hasStake(d.db, who, cr.deal_id))) return reply.code(404).send({ error: NOT_FOUND })
     const deal = (
       await d.db.query<ChangeDeal>(
-        'SELECT id, lead_user, syndicate_id, state, draft, public_code, approved_version, bound_floor_minor, pack_id FROM deal WHERE id = $1',
+        `SELECT ${CHANGE_DEAL_COLUMNS} FROM deal WHERE id = $1`,
         [cr.deal_id],
       )
     ).rows[0]!
@@ -653,6 +666,9 @@ export function registerChanges(app: FastifyInstance, d: ChangeDeps) {
         await applyPerson(c, deal, cr, who.id)
         return { state: 'applied' as const, version: cr.base_version }
       }
+      // not passed when it could not be put in force (Codex r3 R10); `apply` judges it again then
+      const added = await addedNow(c, deal, cr.proposed)
+      if (added.length) throw new Refused(nowWrong(added))
       const { c: cls } = await classifyNow(c, deal, cr.proposed)
       const judged = needsJudgement(cls)
       const j: Judgement = judged ? { verdict: b.verdict, reason: b.reason } : {}
@@ -713,7 +729,7 @@ export function registerChanges(app: FastifyInstance, d: ChangeDeps) {
     if (!cr || (await hasStake(d.db, who, cr.deal_id))) return reply.code(404).send({ error: NOT_FOUND })
     const deal = (
       await d.db.query<ChangeDeal>(
-        'SELECT id, lead_user, syndicate_id, state, draft, public_code, approved_version, bound_floor_minor, pack_id FROM deal WHERE id = $1',
+        `SELECT ${CHANGE_DEAL_COLUMNS} FROM deal WHERE id = $1`,
         [cr.deal_id],
       )
     ).rows[0]!

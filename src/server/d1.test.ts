@@ -2642,7 +2642,7 @@ describe('expiry', () => {
     await db.drop()
   })
   it('TC-KYC-03 the periods are an admin\'s to set, and the change is audited', async () => {
-    expect((await send('GET', '/api/retention-config', admin)).json()).toEqual({ relationship_years: 5, idle_months: 24, kyc_valid_years: 3, transaction_years: 10 })
+    expect((await send('GET', '/api/retention-config', admin)).json()).toEqual({ relationship_years: 5, idle_months: 24, kyc_valid_years: 3, transaction_years: 10, unanswered_days: 90, draft_idle_months: 12 })
     const u = await investor('not.admin@example.test')
     expect((await send('PUT', '/api/retention-config', u, { relationship_years: 6, idle_months: 24, kyc_valid_years: 3 })).statusCode).toBe(403)
     expect((await send('PUT', '/api/retention-config', admin, { relationship_years: -1, idle_months: 24, kyc_valid_years: 3 })).statusCode).toBe(400)

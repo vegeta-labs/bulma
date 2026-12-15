@@ -30,6 +30,7 @@ import { registerD3Invest } from './d3Invest.ts'
 import { registerD3Lead } from './d3Lead.ts'
 import { registerD3Ops } from './d3Ops.ts'
 import { registerD4Money } from './d4Money.ts'
+import { registerD5Refunds } from './d5Refunds.ts'
 import { registerD4Import } from './d4Import.ts'
 import { registerD4Unallocated } from './d4Unallocated.ts'
 import { registerD4Life } from './d4Life.ts'
@@ -73,6 +74,8 @@ export interface ServerDeps {
 export const PUBLIC_ROUTES = new Set([
   '/api/health', '/api/instance/notice', '/api/login', '/*',
   '/api/register', '/api/verify-email', '/api/password/forgot', '/api/password/reset', '/api/account/email/confirm', '/api/party-links/confirm', '/api/kyc/webhook/:provider', '/api/investee/view', '/api/investee/files', '/api/investee/files/remove', '/api/investee/submit',
+  // decision R22: a company controller's own link, no account (D5)
+  '/api/controller/view', '/api/controller/files', '/api/controller/files/remove', '/api/controller/submit',
   '/api/invite/open', '/api/invite/pending', '/api/instructions/verify', '/api/complaints/channel',
 ])
 
@@ -376,13 +379,14 @@ export async function buildServer(d: ServerDeps): Promise<FastifyInstance & { ro
   registerD3Lead(app, { db: d.db, k: d.k, now: d.now, publicUrl: d.publicUrl, mail: d1.mail, previewSheet: d3.previewSheet })
   registerD3Ops(app, { db: d.db, k: d.k, now: d.now, paymentFile: d.paymentFile, mail: d1.mail, sheetFor: d3.sheetFor, qualified: d3.qualified })
   registerD4Money(app, { db: d.db, k: d.k, mail: d1.mail })
+  registerD5Refunds(app, { db: d.db, k: d.k })
   registerD4Unallocated(app, { db: d.db, k: d.k, mail: d1.mail })
   registerD4Import(app, { db: d.db, k: d.k, mail: d1.mail })
-  registerD4Life(app, { db: d.db, k: d.k, mail: d1.mail, now: d.now })
+  registerD4Life(app, { db: d.db, k: d.k, mail: d1.mail, now: d.now, qualified: d3.qualified, adapters: d1.adapters, uploadDeadlineMs: d.uploadDeadlineMs })
   const panel = registerD4Panel(app, { db: d.db, k: d.k, now: d.now, qualified: d3.qualified, previewPage: d3.previewPage, sharedContent: d3.sharedContent })
   registerD4Messages(app, { db: d.db, k: d.k, mail: d1.mail, audienceRows: panel.audienceRows, messageFor: d3.messageFor })
   registerMailTemplates(app, { db: d.db, k: d.k })
-  registerD4Work(app, { db: d.db, k: d.k, now: d.now })
+  registerD4Work(app, { db: d.db, k: d.k, now: d.now, qualified: d3.qualified })
   registerD4Evidence(app, { db: d.db, k: d.k, now: d.now })
   registerDemo(app, { db: d.db, k: d.k })
   registerD4Complaints(app, { db: d.db, k: d.k, mail: d1.mail, now: d.now })
@@ -421,6 +425,8 @@ export async function buildServer(d: ServerDeps): Promise<FastifyInstance & { ro
     if (err instanceof Refused) return reply.code(409).send({ error: err.message, blockers: err.blockers })
     if (err instanceof ZodError) return reply.code(400).send({ error: 'the request is not valid', issues: err.issues.map((i) => `${i.path.join('.')}: ${i.message}`) })
     const status = (err as { statusCode?: number }).statusCode ?? 500
+    // over the body limit (2 MB) on any route: say so, rather than the generic answer
+    if (status === 413) return reply.code(413).send({ error: 'This is too large to send.' })
     if (status < 500) return reply.code(status).send({ error: 'the request is not valid' })
     const ref = randomUUID()
     app.log.error({ ref, code: (err as { code?: string }).code }, 'request failed')

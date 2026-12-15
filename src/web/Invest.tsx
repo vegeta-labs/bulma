@@ -10,6 +10,7 @@ import { api } from './api.ts'
 import { fileLink, openPage, openStep, pageHref, setAddress } from './browser.ts'
 import { INSTRUMENTS, Link, RichView, ROUNDS, SHARE_CLASSES, VOTERS, useData } from './DealShared.tsx'
 import { DealUpdates, Differences } from './DealChange.tsx'
+import { InvestmentRecords, type InvestmentRecord } from './Handoff.tsx'
 import { Problem, useRun } from './Investor.tsx'
 
 export interface Warning {
@@ -183,6 +184,8 @@ interface ListRow {
   name: string | null
   company: string | null
   visible: boolean
+  /** Their own investment record shows though the deal does not (R-PAGE-05): the company only. */
+  record: boolean
   kind: 'invited' | 'committed' | 'not_investing'
   note: string | null
 }
@@ -294,8 +297,8 @@ export function MyDeals() {
             <ul className="list">
               {group(k).map((r) => (
                 <li key={r.deal_id}>
-                  {r.visible ? <Link to={`/invest/${r.deal_id}`}>{r.name ?? r.deal_code}</Link> : <span>{r.deal_code}</span>}
-                  <span className="hint">{r.visible ? r.company : r.note}</span>
+                  {r.visible || r.record ? <Link to={`/invest/${r.deal_id}`}>{r.name ?? r.deal_code}</Link> : <span>{r.deal_code}</span>}
+                  <span className="hint">{r.visible || r.record ? r.company : r.note}</span>
                 </li>
               ))}
             </ul>
@@ -352,6 +355,8 @@ interface DealView {
   warning: Warning
   held?: boolean
   message?: string
+  /** R-CLS-04: once the final amounts are confirmed; it may be all the answer holds. */
+  investment_records?: InvestmentRecord[]
   deal_code: string
   name: string | null
   company: { legal_name: string | null; website: string | null }
@@ -1188,9 +1193,18 @@ function ChangeAmount({ p, c, dealId, onDone }: { p: Participation; c: string; d
 /** Narrow exceptions (§5.5): your own signed documents and valid instructions, whatever else has changed. No company named. */
 export function MyDocuments() {
   const { data } = useData<{
-    participations: Array<{ id: string; deal_code: string; signed: boolean; instruction: boolean; held: boolean; exclusion_notice: string | null }>
+    participations: Array<{
+      id: string
+      deal_code: string
+      signed: boolean
+      certificate: boolean
+      tax_document: string
+      instruction: boolean
+      held: boolean
+      exclusion_notice: string | null
+    }>
   }>('/api/my/participations')
-  const rows = data?.participations.filter((p) => p.signed || p.instruction || p.held || p.exclusion_notice) ?? []
+  const rows = data?.participations.filter((p) => p.signed || p.certificate || p.tax_document === 'ready' || p.instruction || p.held || p.exclusion_notice) ?? []
   if (!rows.length) return null
   return (
     <section className="card" data-testid="my-documents">
@@ -1201,6 +1215,9 @@ export function MyDocuments() {
             <span className="mono">{p.deal_code}</span>
             <span className="row">
               {p.signed && <a {...fileLink(`/api/my/participations/${p.id}/signed`)}>Signed deal sheet</a>}
+              {/* R-CLS-05: the portfolio shows the certificate and the tax document too */}
+              {p.certificate && <a {...fileLink(`/api/my/participations/${p.id}/certificate`)}>Investment certificate</a>}
+              {p.tax_document === 'ready' && <a {...fileLink(`/api/my/participations/${p.id}/tax-document`)}>Tax document</a>}
               {p.instruction && <a {...fileLink(`/api/my/participations/${p.id}/instructions.pdf`)}>Payment details</a>}
               {p.held && <span className="warning">Do not send money for this deal at the moment.</span>}
             </span>
@@ -1254,11 +1271,18 @@ export function MyDealPage({ id }: { id: string }) {
       </p>
     )
   if (!data) return null
-  if (data.held)
+  const records = data.investment_records ?? []
+  // a hold or the end of the deal's content leaves only the person's own record (canSeeOwnInvestmentRecord)
+  if (data.held || !data.key_terms)
     return (
-      <p className="warning card" role="alert" data-testid="held">
-        {data.deal_code}: {data.message}
-      </p>
+      <>
+        {data.held && (
+          <p className="warning card" role="alert" data-testid="held">
+            {data.deal_code}: {data.message}
+          </p>
+        )}
+        <InvestmentRecords records={records} />
+      </>
     )
   const c = data.key_terms.currency
   const fpo = data.warning.regime === 'uk-fpo'
@@ -1322,6 +1346,7 @@ export function MyDealPage({ id }: { id: string }) {
           </>
         )}
       </section>
+      <InvestmentRecords records={records} />
       {data.participations.length > 0 && <DealUpdates dealId={id} currency={c} />}
       {data.participations.map((p) => (
         <ParticipationCard key={p.id} p={p} c={c} fpo={fpo} dealId={id} onChange={() => void reload()} />

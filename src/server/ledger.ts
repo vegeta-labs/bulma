@@ -2,6 +2,7 @@
 // Every transaction that changes a receipt or a refund locks the participation, loads its rows, applies one event with
 // `applyMoney`, writes its own row, then `save` writes back what the rules cut (release per receipt, occupation per refund).
 import { randomUUID } from 'node:crypto'
+import { refundOnRestore } from '../lib/dealLife.ts'
 import { isInterestedParty } from '../lib/gate.ts'
 import {
   applyMoney,
@@ -85,9 +86,11 @@ export async function loadMoney(c: Q, participationId: string, lock = false): Pr
   }))
   const ledger = { receipts, refunds }
   const position: Position = { outcome: p.outcome, due: BigInt(p.cash_due_minor) }
-  // C-FEE-4: from `settled` on, refunds follow the cash the confirmed allocation used
+  // C-FEE-4: once confirmed, the refund owed follows the cash the allocation used (cleared when the confirmation lapses);
+  // approvals take that figure only from `settled` on
   const settled = p.state === 'settled' || p.state === 'closed'
-  const settlement: Settlement = { settled, allocatedCash: settled ? BigInt(p.cash_consumed_minor ?? '0') : 0n }
+  const confirmed = p.cash_consumed_minor !== null
+  const settlement: Settlement = { confirmed: confirmed || settled, settled, allocatedCash: confirmed ? BigInt(p.cash_consumed_minor!) : 0n }
   const todo = (await c.query<{ hold: TodoHold }>('SELECT hold FROM refund_todo WHERE participation_id = $1', [participationId])).rows[0]
   return {
     participationId,
@@ -137,9 +140,34 @@ export async function todoEvent(c: Q, participationId: string, kind: 'reason' | 
   ])
 }
 
+/**
+ * R-CLS-06.1, R-CLS-04: bringing someone back. A refund not yet sent is cancelled (`refundOnRestore`); one sent stays off N
+ * until it is recorded or recalled; one recorded is off N already. `actor` is empty when the system brings them back.
+ */
+export async function cancelUnsentRefunds(c: Tx, participationId: string, actor: string | null) {
+  const refunds = (
+    await c.query<{ id: string; state: 'prepared' | 'approved' | 'sent' | 'recorded' | 'cancelled' }>(
+      "SELECT id, state FROM refund_payment WHERE participation_id = $1 AND state <> 'cancelled' ORDER BY created_at, id",
+      [participationId],
+    )
+  ).rows
+  let m = (await loadMoney(c, participationId))!
+  const cancelled: string[] = []
+  for (const x of refunds) {
+    if (refundOnRestore(x.state) !== 'cancel') continue
+    const after = x.state === 'prepared' ? m : apply(m, { kind: 'cancel_refund', refund: x.id })
+    await c.query("UPDATE refund_payment SET state = 'cancelled', cancelled_by = $2, cancelled_at = clock_timestamp() WHERE id = $1", [x.id, actor])
+    await save(c, m, after, actor)
+    m = after
+    cancelled.push(x.id)
+  }
+  await noteReason(c, (await loadMoney(c, participationId))!, actor)
+  return { cancelled, kept: refunds.filter((x) => x.state === 'sent' || x.state === 'recorded').map((x) => ({ id: x.id, state: x.state })) }
+}
+
 /** One obligation per person: the reason is written again only when it changed (C-FEE-4, TC-FEE-19). */
 export async function noteReason(c: Tx, m: Money, actor: string | null): Promise<string> {
-  const reason = refundReason(m.position.outcome, m.settlement.settled)
+  const reason = refundReason(m.position.outcome, m.settlement.confirmed)
   const last = (
     await c.query<{ value: string }>(
       "SELECT value FROM refund_todo_event WHERE participation_id = $1 AND kind = 'reason' ORDER BY created_at DESC, id DESC LIMIT 1",

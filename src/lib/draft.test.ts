@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { DECK_LIMIT_BYTES, judgeDealFile, LEGAL_LIMIT_BYTES } from './dealFiles.ts'
 import {
+  addedGaps,
   draftGaps,
   draftNotices,
   draftProblems,
+  MAX_PRICE_MICROS,
   reviewChecklist,
   sectionProgress,
   type CarryRecipient,
@@ -186,6 +188,82 @@ describe('instruments', () => {
     )
     expect(problem(withTerms({ pre_money_minor: '100000' }), 'pre_money_minor')).toBeUndefined()
     expect(problem(withTerms({ share_price_micros: '0' }), 'share_price_micros')?.kind).toBe('invalid')
+  })
+
+  it("TC-DRF-02 the share price may be at most Goten's limit of 1,000,000 a share (I-03)", () => {
+    expect(MAX_PRICE_MICROS).toBe(1_000_000_000_000n)
+    expect(problem(withTerms({ share_price_micros: '1000000000000' }), 'share_price_micros')).toBeUndefined()
+    expect(problem(withTerms({ share_price_micros: '1000000000001' }), 'share_price_micros')?.message).toBe(
+      'Share price must be more than 0, and no more than 1,000,000 a share.',
+    )
+  })
+
+  it('TC-DRF-02 / TC-CHG-04 a live change brings a problem when the deal did not have it, or when it touches the wrong field (Codex r2 M10)', () => {
+    const at = (d: Draft) => ({ draft: d, problems: draftProblems(d, ctx()) })
+    const legacy = withTerms({ share_price_micros: '1100000000000' })
+    expect(draftGaps(at(legacy).problems)).toEqual(['Share price'])
+    // left as it was: still allowed, beside an unrelated change
+    expect(addedGaps(at(legacy), at({ ...legacy, terms: { ...legacy.terms, pre_money_minor: '600000000' } }))).toEqual([])
+    // changed to another wrong value: new
+    expect(addedGaps(at(legacy), at({ ...legacy, terms: { ...legacy.terms, share_price_micros: '1200000000000' } }))).toEqual(['Share price'])
+    // made right: nothing
+    expect(addedGaps(at(legacy), at({ ...legacy, terms: { ...legacy.terms, share_price_micros: '1000000000000' } }))).toEqual([])
+    // a problem the deal did not have, on a field the change did not touch
+    const ok = withTerms({})
+    expect(addedGaps(at(ok), at({ ...ok, terms: { ...ok.terms, pay_by: '2020-01-01' } }))).toEqual(['Payment deadline'])
+    // an empty field emptied another way is not touched
+    const noName = { ...full(), basics: { ...full().basics, name: '' } }
+    expect(draftGaps(at(noName).problems)).toEqual(['Deal name'])
+    expect(addedGaps(at(noName), at({ ...noName, basics: { ...noName.basics, name: undefined } }))).toEqual([])
+    // a field inside a list, and the confirmations of the review section
+    const bad = { ...full(), economics: { default_carry_bps: 2000, recipients: [{ ...PERSON, email: 'not an email' }] } }
+    expect(draftGaps(at(bad).problems)).toContain('Carry recipient 1 email')
+    expect(addedGaps(at(bad), at({ ...bad, economics: { ...bad.economics, recipients: [{ ...PERSON, email: 'still not' }] } }))).toEqual([
+      'Carry recipient 1 email',
+    ])
+    expect(addedGaps(at(bad), at({ ...bad, economics: { ...bad.economics, recipients: [{ ...PERSON, email: 'not an email' }] } }))).toEqual([])
+    const unconfirmed = { ...full(), attestations: { board_and_shareholders: false } }
+    expect(addedGaps(at(unconfirmed), at({ ...unconfirmed, attestations: {} }))).toEqual(['Board and shareholder confirmation'])
+    expect(addedGaps(at(unconfirmed), at(unconfirmed))).toEqual([])
+  })
+
+  it('TC-DRF-02 / TC-CHG-04 a problem checked against another field changes when that field does: lowering the allocation under a minimum raise is new (Codex r3 R11)', () => {
+    const at = (d: Draft) => ({ draft: d, problems: draftProblems(d, ctx()) })
+    const terms = (d: Draft, t: Partial<Terms>): Draft => ({ ...d, terms: { ...d.terms, ...t } })
+    // each relational check, against the allocation: made worse is new, an unrelated change is not
+    for (const [field, label] of [
+      ['min_raise_minor', 'Minimum raise'],
+      ['min_commitment_minor', 'Minimum commitment'],
+    ] as const) {
+      const above = withTerms({ [field]: '40000000' })
+      expect(draftGaps(at(above).problems), field).toEqual([label])
+      expect(addedGaps(at(above), at(terms(above, { allocation_minor: '20000000' }))), field).toEqual([label])
+      expect(addedGaps(at(above), at(terms(above, { pre_money_minor: '600000000' }))), field).toEqual([])
+    }
+    // the carry with nobody to receive it, against the carry
+    const nobody = withEconomics({ recipients: [] })
+    expect(draftGaps(at(nobody).problems)).toEqual(['Carry recipients'])
+    expect(addedGaps(at(nobody), at({ ...nobody, economics: { ...nobody.economics, default_carry_bps: 3000 } }))).toEqual(['Carry recipients'])
+    expect(addedGaps(at(nobody), at(nobody))).toEqual([])
+    // a cap asked for by its type and the instrument: another instrument is a change to it
+    const noCap = withTerms({ instrument: 'cln', share_price_micros: undefined, pre_money_minor: undefined, cap_type: 'pre_money' })
+    expect(draftGaps(at(noCap).problems)).toEqual(['Valuation cap'])
+    expect(addedGaps(at(noCap), at(terms(noCap, { instrument: 'safe' })))).toEqual(['Valuation cap'])
+    expect(addedGaps(at(noCap), at(terms(noCap, { cap_type: 'post_money' })))).toEqual(['Valuation cap'])
+    expect(addedGaps(at(noCap), at(terms(noCap, { discount_bps: 1000 })))).toEqual([])
+    // and what every relational check says it reads
+    const reads = (d: Draft, field: string) => problem(d, field)?.reads
+    expect(reads(withTerms({ price_is_placeholder: true }), 'share_price_micros')).toEqual(['terms.instrument', 'terms.price_is_placeholder'])
+    expect(reads(withTerms({ pre_money_minor: undefined }), 'pre_money_minor')).toEqual(['terms.instrument'])
+    expect(reads(noCap, 'cap_minor')).toEqual(['terms.instrument', 'terms.cap_type'])
+    expect(reads({ ...withEconomics({ fee_payer: 'investors' }), terms: { ...full().terms, allocation_minor: '300000' } }, 'fee_payer')).toEqual(['terms.allocation_minor'])
+    expect(reads(withTerms({ allocation_minor: '1' }), 'min_commitment_minor')).toEqual(['terms.allocation_minor'])
+    expect(reads(nobody, 'recipients')).toEqual(['economics.default_carry_bps'])
+    expect(reads(withEconomics({ recipients: [{ ...PERSON, email: 'no' }] }), 'recipients.0.email')).toEqual(['economics.recipients.0.kind'])
+    expect(reads({ ...full(), files: { deck: { kind: 'link', url: 'http://x' } } }, 'deck.url')).toEqual(['files.deck.kind'])
+    expect(reads({ ...withTerms({ instrument: 'fund_units' }), attestations: { board_and_shareholders: true } }, 'fund_mainly_unlisted')).toEqual(['terms.instrument'])
+    // a check on its own field alone reads nothing else
+    expect(reads(withTerms({ allocation_minor: '0' }), 'allocation_minor')).toBeUndefined()
   })
 
   it('TC-DRF-02 a placeholder price is 1.00 and nothing else, and is announced', () => {
@@ -471,7 +549,7 @@ describe('the words match the rule', () => {
   it('TC-DRF-06 a figure too large to hold says so, whichever field it is in', () => {
     const huge = '9999999999999999999'
     expect(problem(withTerms({ share_price_micros: huge }), 'share_price_micros')?.message).toBe(
-      'Share price must be more than 0, and no more than the system can hold.',
+      'Share price must be more than 0, and no more than 1,000,000 a share.',
     )
     expect(problem(withTerms({ round_size_minor: huge }), 'round_size_minor')?.message).toBe(
       'Total round size must be more than 0, and no more than the system can hold.',

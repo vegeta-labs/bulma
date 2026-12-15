@@ -9,7 +9,9 @@ import { appendAudit } from '../store/audit.ts'
 import type { Keyring } from '../store/crypto.ts'
 import { tx, type Db, type Tx } from '../store/db.ts'
 import { sessionStillLive, type SessionUser } from './auth.ts'
-import { dealById, dealGateFacts, REAL_SINCE, type Q } from './d3Core.ts'
+import { PAYOUT_FREEZE } from '../lib/dealLife.ts'
+import { submissionDigest } from '../lib/submission.ts'
+import { dealById, dealGateFacts, payoutExceptionOpen, REAL_SINCE, type Q } from './d3Core.ts'
 import { accountUnknown, apply, dealCurrency, ensureTodo, hasStake, loadMoney, noteReason, sameAccount, save, tellReviewers, todoEvent, type Money } from './ledger.ts'
 import type { MailQueue } from './outbox.ts'
 import { Refused } from './requests.ts'
@@ -29,6 +31,8 @@ const Minor = z
 const Basis = z.string().trim().min(3).max(2000)
 const Name = z.string().trim().min(1).max(200)
 const NOT_FOUND = 'Not found.'
+/** Codex r8 W2: the page shows the same words in place of the form. */
+const NO_RECORDER = 'This refund does not say who recorded it, so no one can show they are someone else: it is not marked checked here and stays on this list.'
 const ONE_OPEN = 'Someone is already working on a refund for this person.'
 
 const s = (x: bigint | null) => (x === null ? null : String(x))
@@ -44,21 +48,25 @@ function view(m: Money) {
     in_flight_minor: s(f.inFlight),
     refunded_minor: s(f.refunded),
     refund_due_minor: s(f.refundDue),
+    // C-FEE-4: before `settled`, an approval may take only money above the amount to pay
+    refund_cap_minor: s(f.refundCap),
     needs_check: f.needsCheck,
     hold_step: m.hold,
   }
 }
 
-/** R-OPS-05: a reviewer or an admin, checked again inside the transaction. The caller checks the stake per deal. */
-export function staffMoneyTx<T>(db: Db, who: SessionUser, fn: (c: Tx) => Promise<T>): Promise<T> {
+/** R-OPS-05: a reviewer or an admin, checked again inside the transaction. The caller checks the stake per deal.
+ * `reviewerOnly`: the routes gated `canReviewDeals` check the same role here, so an admin whose reviewer role is removed
+ * mid-request is refused (Codex D5 r3 R9). */
+export function staffMoneyTx<T>(db: Db, who: SessionUser, fn: (c: Tx) => Promise<T>, reviewerOnly = false): Promise<T> {
   return tx(db, async (c) => {
     await c.query('SELECT 1 FROM instance_profile WHERE id = 1 FOR SHARE')
     if (!(await sessionStillLive(c, who.sessionHmac, who.id))) throw new Refused('Your session has ended.')
     const r = await c.query(
-      "SELECT 1 FROM role_grant g JOIN user_account u ON u.id = g.user_id WHERE g.user_id = $1 AND g.role IN ('reviewer', 'admin') AND u.mfa_enabled_at IS NOT NULL AND u.email_verified_at IS NOT NULL",
-      [who.id],
+      'SELECT 1 FROM role_grant g JOIN user_account u ON u.id = g.user_id WHERE g.user_id = $1 AND g.role = ANY($2::text[]) AND u.mfa_enabled_at IS NOT NULL AND u.email_verified_at IS NOT NULL',
+      [who.id, reviewerOnly ? ['reviewer'] : ['reviewer', 'admin']],
     )
-    if (!r.rowCount) throw new Refused('Only a reviewer or an admin can do this.')
+    if (!r.rowCount) throw new Refused(reviewerOnly ? 'Only a reviewer can do this.' : 'Only a reviewer or an admin can do this.')
     return fn(c)
   }).catch((e: { code?: string; constraint?: string }) => {
     // two people taking the same refund at once: the second is refused (R-OPS-05)
@@ -69,6 +77,7 @@ export function staffMoneyTx<T>(db: Db, who: SessionUser, fn: (c: Tx) => Promise
 
 export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
   const money = { config: { gate: 'canRecordMoney' as const } }
+  const review = { config: { gate: 'canReviewDeals' as const } }
 
   const moneyTx = <T>(who: SessionUser, fn: (c: Tx) => Promise<T>) => staffMoneyTx(d.db, who, fn)
 
@@ -90,7 +99,13 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
         prepared_by: string | null
         due_at_approval: string | null
         held_at_approval: boolean | null
-      }>('SELECT id, participation_id, state, amount_minor, prepared_by, due_at_approval, held_at_approval FROM refund_payment WHERE id = $1', [id])
+        batch_id: string | null
+        dest_name: string
+        dest_account: string
+      }>(
+        'SELECT id, participation_id, state, amount_minor, prepared_by, due_at_approval, held_at_approval, batch_id, dest_name, dest_account FROM refund_payment WHERE id = $1',
+        [id],
+      )
     ).rows[0]
     if (!r) throw new Refused(NOT_FOUND)
     return r
@@ -130,14 +145,17 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
       if (await hasStake(d.db, who, m.dealId)) continue
       const payments = (
         await d.db.query(
-          `SELECT id, state, reason, currency, amount_minor, actual_minor, dest_name, dest_account, differs_from_source, evidence, prepared_by, approved_by, sent_on, exceptions, created_at
+          `SELECT id, state, reason, currency, amount_minor, actual_minor, dest_name, dest_account, differs_from_source, evidence, sent_to_name, sent_to_account, sent_to_evidence,
+                  prepared_by, approved_by, recorded_by, sent_on, exceptions, checked_by, checked_at, check_note, batch_id, created_at
              FROM refund_payment WHERE participation_id = $1 ORDER BY created_at`,
           [id],
         )
       ).rows
       const open = payments.some((p) => ['prepared', 'approved', 'sent'].includes(p.state))
+      // Codex r5 T1: a refund recorded with something to check stays until a reviewer marks it checked, even with nothing due
+      const toCheck = payments.some((p) => p.state === 'recorded' && p.exceptions.length > 0 && p.checked_at === null)
       const f = m.figures
-      if (!(f.needsCheck || (f.refundDue ?? 0n) > 0n || f.hold > 0n || open || m.position.outcome === 'rejected_kyc')) continue
+      if (!(f.needsCheck || (f.refundDue ?? 0n) > 0n || f.hold > 0n || open || toCheck || m.position.outcome === 'rejected_kyc')) continue
       const receipts = (
         await d.db.query<{ created_at: Date; reversed: boolean }>(
           'SELECT created_at, reversed_at IS NOT NULL OR amount_minor = moved_out_minor AS reversed FROM receipt WHERE participation_id = $1',
@@ -171,7 +189,7 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
         investor: info.name,
         outcome: m.position.outcome,
         // one obligation: the reason now, and the earlier ones as history
-        reason: refundReason(m.position.outcome, m.settlement.settled),
+        reason: refundReason(m.position.outcome, m.settlement.confirmed),
         reason_history: reasons,
         // plan R28 (3): with no known payer account, a refund needs an account typed with evidence
         payer_account_known: !accountUnknown((await sourcePayer(d.db, id))?.payer_account),
@@ -279,8 +297,13 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
       const before = await locked(c, who, pre.participation_id)
       const r = await refundRow(c, id)
       if (r.state !== 'prepared') throw new Refused('Only a prepared refund can be approved.')
+      // R-OPS-06: a batch is approved or cancelled whole; its refunds are never approved one by one (Codex r1 #6)
+      if (r.batch_id) throw new Refused('This refund is part of a batch: approve or cancel the batch.')
       // R-OPS-05, plan R28: a second person, in the sandbox too
       if (r.prepared_by === who.id) throw new Refused('The person who prepared a refund cannot approve it.')
+      // R-CLS-06.1: refund approvals on the deal wait while a payout is being sorted out
+      const dealId = (await c.query<{ deal_id: string }>('SELECT deal_id FROM participation WHERE id = $1', [r.participation_id])).rows[0]!.deal_id
+      if (await payoutExceptionOpen(c, dealId)) throw new Refused(PAYOUT_FREEZE)
       const after = apply(before, { kind: 'approve_refund', id, amount: BigInt(r.amount_minor!) })
       await c.query(
         "UPDATE refund_payment SET state = 'approved', approved_by = $2, approved_at = clock_timestamp(), due_at_approval = $3, held_at_approval = $4 WHERE id = $1",
@@ -315,6 +338,8 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
       const before = await locked(c, who, pre.participation_id)
       const r = await refundRow(c, id)
       if (r.state !== 'prepared' && r.state !== 'approved' && r.state !== 'sent') throw new Refused('Only a refund in progress can be cancelled.')
+      // a batch waiting for approval is cancelled whole; once approved, each refund may be cancelled on its own
+      if (r.batch_id && r.state === 'prepared') throw new Refused('This refund is part of a batch waiting for approval: approve or cancel the batch.')
       // a prepared refund is not money yet: it is simply dropped
       const after = r.state === 'prepared' ? before : apply(before, { kind: 'cancel_refund', refund: id, recallEvidence: b.recall_evidence })
       await c.query("UPDATE refund_payment SET state = 'cancelled', cancelled_by = $2, cancelled_at = clock_timestamp(), recall_evidence = $3 WHERE id = $1", [
@@ -335,6 +360,8 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
     dest_name: Name.optional(),
     dest_account: Name.optional(),
     evidence: Basis.optional(),
+    // Codex r1 #10: the form's own key, so a record sent again is not a second refund
+    submission_id: Uuid,
   })
 
   /** R-OPS-05: the money has gone, so recording is never refused; anything unusual is kept as an exception and reviewers are told. */
@@ -344,6 +371,19 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
     const b = RecordBody.parse(req.body)
     const out = await moneyTx(who, async (c) => {
       const before = await locked(c, who, pid)
+      // the same form sent again (a reply lost after the commit) finds its record; nothing is recorded twice. Codex r2 M5:
+      // the same form is the same fingerprint (account, evidence and which refund included; blanking later changes nothing)
+      const digest = submissionDigest((s) => d.k.hmac(s), 'refund-record', pid, b)
+      const sent = (
+        await c.query<{ id: string; submission_sha256: string | null; exceptions: string[] | null }>(
+          'SELECT id, submission_sha256, exceptions FROM refund_payment WHERE submission_id = $1',
+          [b.submission_id],
+        )
+      ).rows[0]
+      if (sent) {
+        if (sent.submission_sha256 !== digest) throw new Refused('This form was already sent with other details: reload the page to see what was recorded.')
+        return { id: sent.id, exceptions: sent.exceptions ?? [], ...view(before) }
+      }
       const actual = BigInt(b.actual_minor)
       const held = await heldNow(c, before)
       const r = b.refund_id ? await refundRow(c, b.refund_id) : null
@@ -362,9 +402,20 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
         heldNow: held,
       })
       if (r) {
+        // Codex r4 S1: the money went to another account than the one prepared: kept on this refund beside the approved one,
+        // so the one transfer leaves flight once; with no evidence it is an exception, as for a new record. Codex r5 T4: only
+        // when the operator gives another account; recorded as prepared, it went where it was approved to, even if that
+        // account has since been blanked with its person. Codex r6 U6: only a field given that differs from the approved one
+        // makes it another account; echoing the approved values (blanked or not) is recording as prepared
+        const sentName = b.dest_name ?? r.dest_name
+        const sentAccount = b.dest_account ?? r.dest_account
+        const elsewhere = !sameAccount({ name: sentName, account: sentAccount }, { name: r.dest_name, account: r.dest_account })
+        if (elsewhere && !b.evidence) exceptions.push('account_differs')
+        const sentTo = elsewhere ? [sentName, sentAccount, b.evidence ?? 'None given when recorded.'] : [null, null, null]
         await c.query(
-          "UPDATE refund_payment SET state = 'recorded', actual_minor = $2, recorded_by = $3, recorded_at = clock_timestamp(), sent_on = $4, exceptions = $5 WHERE id = $1",
-          [id, b.actual_minor, who.id, b.sent_on, exceptions],
+          `UPDATE refund_payment SET state = 'recorded', actual_minor = $2, recorded_by = $3, recorded_at = clock_timestamp(), sent_on = $4, exceptions = $5, submission_id = $6,
+                  submission_sha256 = $7, sent_to_name = $8, sent_to_account = $9, sent_to_evidence = $10 WHERE id = $1`,
+          [id, b.actual_minor, who.id, b.sent_on, exceptions, b.submission_id, digest, ...sentTo],
         )
       } else {
         const src = await sourcePayer(c, pid)
@@ -381,8 +432,8 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
         const currency = src?.currency ?? (await dealCurrency(c, before.dealId))
         await c.query(
           `INSERT INTO refund_payment (id, participation_id, state, reason, currency, actual_minor, source_name, source_account, dest_name, dest_account, differs_from_source, evidence,
-                                       recorded_by, recorded_at, sent_on, exceptions)
-           VALUES ($1, $2, 'recorded', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp(), $13, $14)`,
+                                       recorded_by, recorded_at, sent_on, exceptions, submission_id, submission_sha256)
+           VALUES ($1, $2, 'recorded', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp(), $13, $14, $15, $16)`,
           [
             id,
             pid,
@@ -398,6 +449,8 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
             who.id,
             b.sent_on,
             exceptions,
+            b.submission_id,
+            digest,
           ],
         )
       }
@@ -414,5 +467,40 @@ export function registerD4Money(app: FastifyInstance, d: D4MoneyDeps) {
     })
     await d.mail.flush()
     return out
+  })
+
+  /** Codex r5 T1 (R-OPS-05): a reviewer other than the one who recorded it marks a refund recorded with something to check as
+   * checked, with a note; until then it stays on this list and in the workbench. */
+  app.post<{ Params: { id: string } }>('/api/review/refunds/:id/check', review, async (req) => {
+    const who = req.user!
+    const id = Uuid.parse(req.params.id)
+    const b = z.strictObject({ note: Basis }).parse(req.body ?? {})
+    return staffMoneyTx(
+      d.db,
+      who,
+      async (c) => {
+        const pre = await refundRow(c, id)
+        await locked(c, who, pre.participation_id)
+        const r = (
+          await c.query<{ state: string; exceptions: string[]; recorded_by: string | null; checked_at: Date | null; real: boolean }>(
+            `SELECT x.state, x.exceptions, x.recorded_by, x.checked_at, p.created_at >= ${REAL_SINCE} AS real
+               FROM refund_payment x JOIN participation p ON p.id = x.participation_id WHERE x.id = $1`,
+            [id],
+          )
+        ).rows[0]!
+        // Codex r6 U2: the same boundary as the list (R-OP-02): a sandbox refund is not checked after the switch
+        if (!r.real) throw new Refused('This refund is from the sandbox, so it is not checked now the instance is live.')
+        if (r.state !== 'recorded' || r.exceptions.length === 0) throw new Refused('Only a refund recorded with something to check is marked checked.')
+        if (r.checked_at) throw new Refused('This refund was already checked.')
+        // Codex r8 W2: an older refund (recorded before Codex r7 V1, by a direct write) names nobody: no check can show it is
+        // someone else's, and the database refuses it; it stays on the list
+        if (r.recorded_by === null) throw new Refused(NO_RECORDER)
+        if (r.recorded_by === who.id) throw new Refused('You recorded this refund, so someone else checks it.')
+        await c.query('UPDATE refund_payment SET checked_by = $2, check_note = $3 WHERE id = $1', [id, who.id, b.note])
+        await appendAudit(c, d.k, { actor: who.id, action: 'refund.checked', entity: id, detail: { exceptions: r.exceptions } })
+        return { ok: true }
+      },
+      true,
+    )
   })
 }

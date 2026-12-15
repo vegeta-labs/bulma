@@ -183,7 +183,7 @@ async function factsFor(c: Q, a: Audience, o: OutboxDeps): Promise<SendFacts & {
   }
   if (a.kind === 'message') {
     // without the deal routes nobody can be judged, so nothing goes
-    const m = o.message ? await o.message(c, a.userId, a.dealId) : { delivery: { kind: 'excluded', reason: 'ended' } as const, warning: null }
+    const m = o.message ? await o.message(c, a.userId, a.messageId) : { delivery: { kind: 'excluded', reason: 'ended' } as const, warning: null }
     f.delivery = m.delivery
     f.warning = m.warning
     f.held = m.delivery.kind === 'excluded' && m.delivery.reason === 'held'

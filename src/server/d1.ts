@@ -87,8 +87,9 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
   const heldAccount = async (c: Tx, who: { id: string; sessionHmac: string }) => {
     // the instance before the account, as the switch takes them: the other way round the two can deadlock
     await modeShare(c)
-    // a password change or reset holds this row: wait for it here, so what is checked next is what is true after the wait
-    const u = (await c.query<{ mfa_enabled_at: Date | null; email_verified_at: Date | null }>('SELECT mfa_enabled_at, email_verified_at FROM user_account WHERE id = $1 FOR UPDATE', [who.id])).rows[0]
+    // a password change or reset holds this row: wait for it here, so what is checked next is what is true after the wait. No key
+    // update: a step that queues mail to this person (its row checked by key) does not wait behind it (Codex D5 r3 R8)
+    const u = (await c.query<{ mfa_enabled_at: Date | null; email_verified_at: Date | null }>('SELECT mfa_enabled_at, email_verified_at FROM user_account WHERE id = $1 FOR NO KEY UPDATE', [who.id])).rows[0]
     // closing and retention end the sessions, so this also stops a write to an account that is gone
     if (!u || !(await sessionStillLive(c, who.sessionHmac, who.id))) throw new Refused('Your session has ended.')
     return u
@@ -156,7 +157,7 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
         const id = await createUser(c, d.k, { email: b.email, name: `${b.first_name} ${b.last_name}`, passwordHash: hash, by: null, selfRegistered: true, firstName: b.first_name, lastName: b.last_name })
         // R-LNK-10: an invitation opened in this browser is attached to the new account on the server, so it survives another device
         const opened = req.cookies?.bulma_invite
-        if (opened) await c.query('UPDATE pending_invite SET user_id = $2 WHERE browser_hmac = $1 AND user_id IS NULL AND expires_at > now()', [d.k.hmac(`pending\0${opened}`), id])
+        if (opened) await c.query('UPDATE pending_invite SET user_id = $2 WHERE browser_hmac = $1 AND user_id IS NULL AND expires_at > $3', [d.k.hmac(`pending\0${opened}`), id, now().toISOString()])
         return issueToken(c, id, 'verify_email')
       }
       if (u.disabled_at) return 'closed' as const
@@ -164,7 +165,7 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
       // R-LNK-10: an invitation opened in this browser goes with this address too. Only whoever proves the mailbox can use
       // it, so attaching it here gives nothing to someone who merely typed the address (D3, Codex round 5).
       const reopened = req.cookies?.bulma_invite
-      if (reopened) await c.query('UPDATE pending_invite SET user_id = $2 WHERE browser_hmac = $1 AND user_id IS NULL AND expires_at > now()', [d.k.hmac(`pending\0${reopened}`), u.id])
+      if (reopened) await c.query('UPDATE pending_invite SET user_id = $2 WHERE browser_hmac = $1 AND user_id IS NULL AND expires_at > $3', [d.k.hmac(`pending\0${reopened}`), u.id, now().toISOString()])
       // An unconfirmed address, perhaps claimed by someone else: this credential waits on its own link and needs the mailbox (R-ACC-01).
       // Earlier links stay: each opens only with its own password, so nobody without the mailbox can spoil the owner's.
       return issueToken(c, u.id, 'verify_email', { pending: { hash, first: b.first_name, last: b.last_name } })
@@ -374,10 +375,10 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
     return { ok: true, ...(await setRetentionHold(x, req.user!, Uuid.parse(req.params.id), hold)) }
   })
   // R-KYC-04, R-ENT-03: the periods are the operator's to set
-  app.get('/api/retention-config', admin, async () => (await d.db.query('SELECT relationship_years, idle_months, kyc_valid_years, transaction_years FROM retention_config')).rows[0])
+  app.get('/api/retention-config', admin, async () => (await d.db.query('SELECT relationship_years, idle_months, kyc_valid_years, transaction_years, unanswered_days, draft_idle_months FROM retention_config')).rows[0])
   app.put('/api/retention-config', admin, async (req) => {
     // zero is allowed: how long is the operator's and its lawyers' call, and the real mode has a second admin (R-KYC-04)
-    const b = z.strictObject({ relationship_years: z.number().int().min(0).max(100), idle_months: z.number().int().min(1).max(1200), kyc_valid_years: z.number().int().min(1).max(100), transaction_years: z.number().int().min(0).max(10).optional() }).parse(req.body)
+    const b = z.strictObject({ relationship_years: z.number().int().min(0).max(100), idle_months: z.number().int().min(1).max(1200), kyc_valid_years: z.number().int().min(1).max(100), transaction_years: z.number().int().min(0).max(10).optional(), unanswered_days: z.number().int().min(0).max(36500).optional(), draft_idle_months: z.number().int().min(1).max(1200).optional() }).parse(req.body)
     return { ok: true, ...(await changeRetentionPeriods(x, req.user!, b)) }
   })
   // R-OP-01: mail stays here in a sandbox. Links that act on an account are for an admin to see, not for whoever asked.
@@ -392,6 +393,17 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
   const EntityBody = z.strictObject({ fields: z.record(z.string().regex(/^[a-z_]{1,40}$/), FieldValue), parties: z.array(PartyBody).max(100).default([]) })
 
   const entityName = (type: string, fields: Record<string, string>) => (type === 'individual' ? fields.full_name : fields.name) ?? ''
+
+  /**
+   * Codex D5 r3 R8: the deals an entity change can touch (its active participations, notices naming the deal), held before the
+   * entity, as a step that approves a sheet or settles holds the deal and then the lead entity: the other way round the two deadlock.
+   */
+  async function dealsBeforeEntity(c: Pick<Tx, 'query'>, entity: string) {
+    await c.query(
+      "SELECT dl.id FROM deal dl WHERE dl.id IN (SELECT deal_id FROM participation WHERE entity_id = $1 AND outcome = 'active') AND dl.state NOT IN ('settled', 'closed') ORDER BY dl.id FOR KEY SHARE OF dl",
+      [entity],
+    )
+  }
 
   async function ownEntity(c: Pick<Tx, 'query'>, id: string, user: string, lock = false) {
     const r = await c.query<{ id: string; type: EntityType; current_version: number }>(`SELECT id, type, current_version FROM legal_entity WHERE id = $1 AND owner_user = $2 AND created_at >= ${LIVE}${lock ? ' FOR UPDATE' : ''}`, [id, user])
@@ -522,6 +534,7 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
     if (!(await reserveAttempt(d.db, [d.k.hmac(`entity-edit\0${req.user!.id}`)]))) throw new Refused('Too many changes. Try later.')
     const version = await tx(d.db, async (c) => {
       await liveShare(c, req.user!)
+      await dealsBeforeEntity(c, id)
       const e = await ownEntity(c, id, req.user!.id, true)
       await refuseIfRejected(c, id)
       return newVersion(c, id, e.type, e.current_version, b.fields, b.parties)
@@ -574,6 +587,7 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
       await tx(d.db, async (c) => {
         await liveShare(c, req.user!)
         // the limits again, under locks: the checks above let parallel uploads past together
+        await dealsBeforeEntity(c, id)
         const e = await ownEntity(c, id, req.user!.id, true)
         await refuseIfRejected(c, id)
         const now2 = (await c.query<{ n: string; bytes: string }>('SELECT count(*) AS n, coalesce(sum(size_bytes), 0) AS bytes FROM stored_file WHERE owner_id = $1', [id])).rows[0]!
@@ -910,8 +924,17 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
       // the entity first: every decision on any of its cases goes one at a time, so a refusal cannot be overtaken
       const owner = (await c.query<{ entity_id: string }>(`SELECT entity_id FROM kyc_case WHERE id = $1 AND created_at >= ${LIVE}`, [id])).rows[0]
       if (!owner) throw new Refused('No such case waiting for a decision.')
+      // Codex D5 r4 S7: the accounts of the people a refusal ends (the owner's, and whoever holds a running part with this entity)
+      // before the deals and the entity, as the owner's own entity change takes them (since r5 T8 the refusal no longer writes
+      // to them: the relationship end is on its own row; the order is kept)
+      await c.query(
+        `SELECT 1 FROM user_account WHERE id IN (SELECT owner_user FROM legal_entity WHERE id = $1 UNION SELECT user_id FROM participation WHERE entity_id = $1 AND outcome = 'active')
+          ORDER BY id FOR NO KEY UPDATE`,
+        [owner.entity_id],
+      )
+      await dealsBeforeEntity(c, owner.entity_id)
       await c.query('SELECT 1 FROM legal_entity WHERE id = $1 FOR UPDATE', [owner.entity_id])
-      await recheck() // the wait for that lock can be long
+      await recheck() // the waits for those locks can be long
       await refuseIfRejected(c, owner.entity_id)
       const k = (await c.query<{ status: string; entity_id: string; entity_version: number; owner_user: string; current_version: number; late_provider_result: string | null }>(
         `SELECT k.status, k.entity_id, k.entity_version, e.owner_user, e.current_version, k.late_provider_result FROM kyc_case k JOIN legal_entity e ON e.id = k.entity_id WHERE k.id = $1 AND k.created_at >= ${LIVE} FOR UPDATE OF k`, [id],

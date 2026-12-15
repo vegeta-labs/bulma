@@ -16,8 +16,8 @@ const sha = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
 /** §5.5: whether a person passes for a deal now, and the warning their category gets. */
 export type PromotionFor = (c: Q, userId: string, dealId: string) => Promise<{ passes: boolean; warning: PromoWarning | null }>
 
-/** R-COM-04: what a lead's message is for this person now, and the warning their category gets. */
-export type MessageFor = (c: Q, userId: string, dealId: string) => Promise<{ delivery: Delivery; warning: PromoWarning | null }>
+/** R-COM-04, R-COM-05: what this message (a lead's message or a company update) is for this person now, and the warning their category gets. */
+export type MessageFor = (c: Q, userId: string, messageId: string) => Promise<{ delivery: Delivery; warning: PromoWarning | null }>
 
 export interface ComposeDeps {
   publicUrl?: string
