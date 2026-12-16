@@ -3,14 +3,14 @@ import { pdfLines, pdfText } from '../../src/server/pdfText.ts'
 import { renderPdf } from '../../src/server/pdf.ts'
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { packDir, testVersion } from '../demo-pack.ts'
 import { BUILT_FROM, codeDiffers, commitProblem, inventory, noteSource, packPath, sourceProblem, sourceState } from './source.ts'
 import { holdLock, LOCK } from './lock.ts'
-import { clockProblem, offsetText } from './clock.ts'
+import { clockProblem, moveCommand, offsetText } from './clock.ts'
 import { readTar, splitName, tarProblems, writeTar } from './tar.ts'
 import { companiesIn, fictionalHost, hostsIn, manifestProblems, manifestText, pdfStrings, scanText } from './pack.ts'
 
@@ -584,6 +584,23 @@ describe('demo pack: only output of the committed code is packed (scripts/demo-e
 describe('demo export: the database clock (scripts/demo-export/clock.ts; Codex P r1 #8)', () => {
   it('TC-DEMO-09 the offset file always has a sign, so libfaketime reads a forward move as one', () => {
     expect([86_400, 0, -2_000_000].map(offsetText)).toEqual(['+86400', '+0', '-2000000'])
+  })
+
+  it('TC-DEMO-09 moving the clock replaces the offset file whole, so the database never reads an empty one and ends', () => {
+    const d = mkdtempSync(join(tmpdir(), 'demo-clock-'))
+    const file = join(d, 'offset')
+    writeFileSync(file, '+0\n')
+    // a reader that has the file open still finds the old offset in it: the file was not emptied under it
+    const reader = openSync(file, 'r')
+    try {
+      execFileSync('sh', ['-c', moveCommand(-86_400, file)])
+      expect(readFileSync(reader, 'utf8')).toBe('+0\n')
+      expect(readFileSync(file, 'utf8')).toBe('-86400\n')
+      expect(readdirSync(d)).toEqual(['offset'])
+    } finally {
+      closeSync(reader)
+      rmSync(d, { recursive: true, force: true })
+    }
   })
 
   it('TC-DEMO-09 the database clock is held against the time before and after the query, so a slow docker call is no mismatch (Codex P r2 #9)', () => {

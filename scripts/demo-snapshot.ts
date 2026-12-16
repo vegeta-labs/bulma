@@ -48,7 +48,8 @@ const HOUR = 3_600_000
 const OUT = '.demo-export'
 const IMAGE = 'bulma-demo-export-pg'
 const CONTAINER = `bulma-demo-export-${randomBytes(4).toString('hex')}`
-const DB_PORT = Number(process.env.DEMO_EXPORT_DB_PORT ?? 55491)
+// below 49152: macOS hands out higher ports to outgoing connections, and one of them can hold this port
+const DB_PORT = Number(process.env.DEMO_EXPORT_DB_PORT ?? 45491)
 const PORT = Number(process.env.DEMO_EXPORT_PORT ?? 4329)
 const BASE = `http://127.0.0.1:${PORT}`
 /** Fixed amounts the investor's "Show what I would pay" answers in the pack (plan §5.2); any other shows the demo sentence. */

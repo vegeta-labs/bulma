@@ -18,7 +18,7 @@ import {
 } from '../lib/draft.ts'
 import type { FeeConfig } from '../lib/fees.ts'
 import { raiseFor } from '../lib/estimate.ts'
-import { canAdministerDeal, canApproveDealContent, canReviewDeal, isInterestedParty, type DealParties } from '../lib/gate.ts'
+import { canAdministerDeal, canApproveDealContent, canReviewDeal, isInterestedParty, reviewPage, type DealParties } from '../lib/gate.ts'
 import type { Mode } from '../lib/instance.ts'
 import { contentOf, diffContent, stableJson } from '../lib/snapshot.ts'
 import { appendAudit } from '../store/audit.ts'
@@ -45,7 +45,7 @@ export interface D2Deps {
   downloadDeadlineMs?: number
 }
 
-interface DealRow {
+export interface DealRow {
   id: string
   lead_user: string
   syndicate_id: string | null
@@ -934,8 +934,7 @@ export function registerD2(app: FastifyInstance, d: D2Deps) {
       // one view of the database for the whole page, so the hash a decision will name is the hash of exactly what is shown
       await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
       const deal = (await c.query<DealRow>('SELECT * FROM deal WHERE id = $1 AND deleted_at IS NULL', [id])).rows[0]
-      // the page holds internal notes and the company's documents: not for someone with a stake, and a draft has not been submitted to anyone
-      if (!deal || deal.state === 'draft' || !canReviewDeal(req.user, req.user!.email, await partiesOf(c, deal))) return null
+      if (!deal || reviewPage(req.user, req.user!.email, deal.state, await partiesOf(c, deal)) !== 'open') return null
       const events = (
         await c.query('SELECT event, from_state, to_state, actor, reason, internal_note, created_at FROM review_event WHERE deal_id = $1 ORDER BY created_at', [
           id,

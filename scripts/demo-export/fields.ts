@@ -299,6 +299,7 @@ export const ALLOWED_FIELDS: ReadonlySet<string> = new Set([
   'review',
   'reviewDays',
   'review_days',
+  'review_page',
   'review_target_days',
   'reviewer',
   'risk_summary',

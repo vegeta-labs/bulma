@@ -16,6 +16,12 @@ export interface ExportClock {
 export const offsetText = (seconds: number) => `${seconds < 0 ? '-' : '+'}${Math.abs(seconds)}`
 
 /**
+ * The shell command that moves the database's clock. The file is replaced whole, never written in place: the server reads it on
+ * every time call, and libfaketime ends the server when it finds the file empty.
+ */
+export const moveCommand = (seconds: number, file = '/faketime/offset') => `echo ${offsetText(seconds)} > ${file}.next && mv -f ${file}.next ${file}`
+
+/**
  * Why the database's time `db` is not this process's, read between `before` and `after` (fake times, ms), or null. Whole
  * seconds in the offset file and the time between the reads allow a second either side.
  */
@@ -38,7 +44,7 @@ export function exportClock(container: string): ExportClock {
     set(at) {
       const offset = Math.round((at - RealDate.now()) / 1000)
       // libfaketime reads a move only with its sign ("+86400"); without one it is not a move (Codex P r1 #8)
-      execFileSync('docker', ['exec', container, 'sh', '-c', `echo ${offsetText(offset)} > /faketime/offset`])
+      execFileSync('docker', ['exec', container, 'sh', '-c', moveCommand(offset)])
       offsetMs = offset * 1000
       follow()
       // the database must now read the same time as this process. The fake `Date` stands still while this process waits for

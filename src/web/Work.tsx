@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { COMPLAINT_MAX } from '../lib/complaint.ts'
 import { money } from '../lib/dealSheet.ts'
+import type { ReviewPage } from '../lib/gate.ts'
 import { parseWorkKey } from '../lib/workQueue.ts'
 import { api } from './api.ts'
 import { Link, useData } from './DealShared.tsx'
@@ -51,6 +52,7 @@ interface BoardDeal {
   received_minor: string
   due_minor: string
   closing_gaps: string[] | null
+  review_page: ReviewPage | null
 }
 
 /** A deadline is a day, or an instant shown to the minute (UTC, as stored). */
@@ -377,9 +379,14 @@ export function OpsHome({ me, reviewer }: { me: string; reviewer: boolean }) {
   )
 }
 
+const NO_REVIEW_PAGE: Record<Exclude<ReviewPage, 'open'>, string> = {
+  draft: 'This deal is a draft. Its review page opens once the lead submits it for review.',
+  stake: 'You have a stake in this deal, so you cannot open its review page. A reviewer with no stake in it handles the review.',
+}
+
 /** One deal for staff: its board row and every investor, read only, with each person's evidence pack. */
-export function OpsDeal({ id, admin, reviewer }: { id: string; admin: boolean; reviewer: boolean }) {
-  const { data, reload } = useData<{ deals: BoardDeal[] }>('/api/ops/deals')
+export function OpsDeal({ id, admin }: { id: string; admin: boolean }) {
+  const { data, error, reload } = useData<{ deals: BoardDeal[] }>('/api/ops/deals')
   const d = data?.deals.find((x) => x.id === id)
   return (
     <section className="card" data-testid="ops-deal">
@@ -387,15 +394,22 @@ export function OpsDeal({ id, admin, reviewer }: { id: string; admin: boolean; r
         <Link to="/ops">Back to operations</Link>
       </p>
       <h2>{d ? dealTitle(d) : 'Deal'}</h2>
+      <Problem error={error} />
+      {data && !d && <p className="hint">This deal is not on the deal board, so its stage and its review page cannot be shown here.</p>}
       {d && (
         <p className="hint">
           {d.public_code} · {d.state}
         </p>
       )}
-      {reviewer && (
+      {d?.review_page === 'open' && (
         <p data-testid="ops-review-page">
           <Link to={`/review/${id}`}>Open the deal's review page</Link>{' '}
           <span className="hint">The review, the company check, money received, closing, the payout to the company and the documents are there.</span>
+        </p>
+      )}
+      {(d?.review_page === 'draft' || d?.review_page === 'stake') && (
+        <p className="hint" data-testid="ops-no-review-page">
+          {NO_REVIEW_PAGE[d.review_page]}
         </p>
       )}
       <DealDecisions dealId={id} state={d?.state ?? null} currency={d?.currency ?? 'GBP'} onChange={() => void reload()} />

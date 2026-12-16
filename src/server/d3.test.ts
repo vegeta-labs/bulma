@@ -11049,6 +11049,39 @@ describe('D4 operator workbench: to-do list, deal board, every deal’s list (R-
     expect(drow).toMatchObject({ state: 'draft', closing_gaps: null, flags: [] })
   }, OVER_THE_WHOLE_DATABASE)
 
+  it('TC-OPS-02 the board says whether the reader can open the review page, and the page answers the same', async () => {
+    const live = await liveDeal(lead)
+    const draft = (await inject('POST', '/api/deals', lead, {})).json().id as string
+    const member = await staff(unique('stake'), ['reviewer'])
+    await t.owner.query("INSERT INTO deal_member (deal_id, user_id, role) VALUES ($1, $2, 'member')", [live, member.id])
+    for (const [who, deal, says, status] of [
+      [reviewer, live, 'open', 200],
+      [reviewer, draft, 'draft', 404],
+      [member, live, 'stake', 404],
+    ] as const) {
+      const row = ((await inject('GET', '/api/ops/deals', who)).json().deals as Array<Record<string, unknown>>).find((r) => r.id === deal)!
+      expect(row.review_page).toBe(says)
+      expect((await inject('GET', `/api/review/deals/${deal}`, who)).statusCode, says).toBe(status)
+    }
+    const onlyAdmin = await staff(unique('admin'), ['admin'])
+    expect(((await inject('GET', '/api/ops/deals', onlyAdmin)).json().deals as Array<Record<string, unknown>>).find((r) => r.id === live)!.review_page).toBeNull()
+  }, OVER_THE_WHOLE_DATABASE)
+
+  it('TC-OPS-01 company details leave the to-do list while nobody can decide them: the deal is back to a draft, or rejected', async () => {
+    const deal = await submitted()
+    await t.owner.query("UPDATE investee SET status = 'submitted' WHERE deal_id = $1", [deal])
+    const key = `investee:${(await t.owner.query<{ id: string }>('SELECT id FROM investee WHERE deal_id = $1', [deal])).rows[0]!.id}`
+    expect(await item(key)).toBeDefined()
+    expect((await inject('POST', `/api/deals/${deal}/withdraw`, lead, {})).statusCode).toBe(200)
+    expect(await item(key)).toBeUndefined()
+    // submitted again: back on the list
+    expect((await inject('POST', `/api/deals/${deal}/submit`, lead, {})).statusCode).toBe(200)
+    expect(await item(key)).toBeDefined()
+    const no = await inject('POST', `/api/review/deals/${deal}/reject`, reviewer, { reviewed_sha256: await latestSha(deal), reason: 'Not for us' })
+    expect(no.statusCode, no.body).toBe(200)
+    expect(await item(key)).toBeUndefined()
+  }, OVER_THE_WHOLE_DATABASE)
+
   it('TC-AUTHZ-08 reviewers and admins read every deal’s list, even with a stake, and change nothing; the export is audited and follows the operator’s roles', async () => {
     const deal = await liveDeal(lead)
     const x = await committed(deal)

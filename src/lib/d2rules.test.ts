@@ -11,7 +11,7 @@ import {
 } from './dealState.ts'
 import { contentOf, diffContent, stableJson } from './snapshot.ts'
 import { investeeCanChange, investeeGaps, investeeLinkOpen, reminderAllowed, requiredInvesteeDocs, type InvesteeStatus } from './investee.ts'
-import { canAdministerDeal, canApproveDealContent, canReviewDeal, isInterestedParty, type Actor, type DealParties } from './gate.ts'
+import { canAdministerDeal, canApproveDealContent, canReviewDeal, isInterestedParty, reviewPage, type Actor, type DealParties } from './gate.ts'
 
 const person = (over: Partial<Actor> = {}): Actor => ({ id: 'u1', roles: [], mustChangePassword: false, emailVerified: true, mfaOn: true, ...over })
 const NO_STAKE: DealParties = { leadUserIds: ['lead'], memberUserIds: ['member'], carryRecipientEmails: ['carry@example.test'] }
@@ -39,6 +39,18 @@ describe('who may act on a deal', () => {
     expect(canReviewDeal(person({ roles: ['admin', 'approver'] }), 'r@example.test', NO_STAKE)).toBe(false)
     expect(canReviewDeal(person({ roles: ['reviewer'], mfaOn: false }), 'r@example.test', NO_STAKE)).toBe(false)
     expect(canReviewDeal(null, 'r@example.test', NO_STAKE)).toBe(false)
+  })
+
+  it('TC-OPS-02 the review page: open to a reviewer with no stake once submitted; a draft and a stake each give their reason; nothing for anyone else', () => {
+    const mine = { ...NO_STAKE, memberUserIds: ['u1'] }
+    for (const state of ['in_review', 'changes_requested', 'rejected', 'approved', 'live', 'closing', 'closed', 'cancelled'])
+      expect(reviewPage(reviewer, 'r@example.test', state, NO_STAKE), state).toBe('open')
+    expect(reviewPage(reviewer, 'r@example.test', 'draft', NO_STAKE)).toBe('draft')
+    expect(reviewPage(reviewer, 'r@example.test', 'live', mine)).toBe('stake')
+    expect(reviewPage(reviewer, 'r@example.test', 'draft', mine)).toBe('stake')
+    expect(reviewPage(person({ roles: ['admin'] }), 'r@example.test', 'live', NO_STAKE)).toBeNull()
+    expect(reviewPage(person({ roles: ['reviewer'], mfaOn: false }), 'r@example.test', 'live', NO_STAKE)).toBeNull()
+    expect(reviewPage(null, '', 'live', NO_STAKE)).toBeNull()
   })
 
   it('TC-OP-07 content approval needs the approver role; a reviewer alone does not have it', () => {

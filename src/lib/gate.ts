@@ -73,6 +73,20 @@ export function canReviewDeal(a: Actor | null, email: string, p: DealParties): b
   return hasRole('reviewer')(a) && !!a && !isInterestedParty({ id: a.id, email }, p)
 }
 
+/** What someone finds at a deal's review page. */
+export type ReviewPage = 'open' | 'draft' | 'stake'
+
+/**
+ * The review page holds internal notes and the company's documents: not for someone with a stake, and a draft has not been
+ * submitted to anyone. Null for anyone who is not a reviewer. The page's route and the operations page ask this one function; the
+ * review queue and the to-do list have their own rules (`canReviewDeal`, `hasStake`), which are never wider.
+ */
+export function reviewPage(a: Actor | null, email: string, state: string, p: DealParties): ReviewPage | null {
+  if (!hasRole('reviewer')(a)) return null
+  if (!canReviewDeal(a, email, p)) return 'stake'
+  return state === 'draft' ? 'draft' : 'open'
+}
+
 /** R-PIP-01: the expected-investor list is read by the lead and the deal's team, and by reviewers and admins, read only. */
 export function canReadPipeline(a: Actor | null, p: DealParties): boolean {
   return canAdministerDeal(a, p) || hasRole('reviewer')(a) || hasRole('admin')(a)

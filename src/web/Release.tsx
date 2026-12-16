@@ -72,18 +72,34 @@ function SheetFacts({ s, confirmedAt, unpaired }: { s: SheetFields; confirmedAt:
   )
 }
 
+export type SheetDone = 'prepared' | 'approved'
+const DONE_WORDS: Record<SheetDone, string> = {
+  prepared: 'The release sheet is prepared. Someone else approves it.',
+  approved: 'The release sheet is approved.',
+}
+
 /** On `/review/:id` while closing (and read only once settled): the system's release sheet, prepared by one person, approved by another. */
-export function ReleaseSheet({ dealId, onChange }: { dealId: string; onChange: () => void }) {
+export function ReleaseSheet({
+  dealId,
+  done,
+  onDone,
+  onChange,
+}: {
+  dealId: string
+  /** What was last done here. Kept by the page: this block is built again when the stage or the account moves. */
+  done: SheetDone | null
+  onDone: (done: SheetDone | null) => void
+  onChange: () => void
+}) {
   const { data, error: loadError, reload } = useData<SheetData>(`/api/review/deals/${dealId}/release-sheet`)
-  const [said, setSaid] = useState('')
   const { error, run } = useRun()
   if (!data) return loadError ? <Problem error={loadError} /> : null
-  const act = (call: () => Promise<unknown>, done: string) =>
+  const act = (call: () => Promise<unknown>, what: SheetDone) =>
     void run(async () => {
-      setSaid('')
+      onDone(null)
       try {
         await call()
-        setSaid(done)
+        onDone(what)
       } finally {
         await reload()
       }
@@ -119,10 +135,7 @@ export function ReleaseSheet({ dealId, onChange }: { dealId: string; onChange: (
                 {data.approve_refusal}
               </p>
             ) : (
-              <button
-                type="button"
-                onClick={() => act(() => api(`/api/review/release-sheets/${data.sheet.id}/approve`, 'POST', {}), 'The release sheet is approved.')}
-              >
+              <button type="button" onClick={() => act(() => api(`/api/review/release-sheets/${data.sheet.id}/approve`, 'POST', {}), 'approved')}>
                 Approve the release sheet
               </button>
             ))}
@@ -145,7 +158,7 @@ export function ReleaseSheet({ dealId, onChange }: { dealId: string; onChange: (
                       bank_version: data.draft!.bank_version,
                       amount_minor: data.draft!.amount_minor,
                     }),
-                  'The release sheet is prepared. Someone else approves it.',
+                  'prepared',
                 )
               }
             >
@@ -154,9 +167,10 @@ export function ReleaseSheet({ dealId, onChange }: { dealId: string; onChange: (
           </>
         )
       )}
-      {said && (
+      {/* only while it is still so: not beside a sheet that moved on or was voided */}
+      {done && data.sheet?.status === done && (
         <p role="status" data-testid="sheet-said">
-          {said}
+          {DONE_WORDS[done]}
         </p>
       )}
       <Problem error={error} />
@@ -291,7 +305,11 @@ function EndException({
         Your reason
         <textarea minLength={3} maxLength={2000} value={reason} onChange={(e) => setReason(e.target.value)} />
       </label>
-      <button type="button" disabled={r.length < 3} onClick={() => post('accept', { reason: r, still_out_minor: stillOut }, () => 'The payout is accepted. The deal is settled.')}>
+      <button
+        type="button"
+        disabled={r.length < 3}
+        onClick={() => post('accept', { reason: r, still_out_minor: stillOut }, () => 'The payout is accepted. The deal is settled.')}
+      >
         Accept the payout
       </button>
       {owing.length > 0 && (

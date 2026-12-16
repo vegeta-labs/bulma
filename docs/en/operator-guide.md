@@ -62,7 +62,7 @@ On a deal:
 - **Refunds after the final amounts** (reviewer or admin): see [Closing a deal](#closing-a-deal).
 - **Holdings** (admin, once the company is paid): who still holds the deal's investment. Once you know a holding has ended, for example after a sale or a write-off, click **Record that the holding ended** and confirm. It is recorded once and cannot be undone: that person's retention period starts from it.
 
-A reviewer also sees **Open the deal's review page** here, which leads to closing (below).
+A reviewer also sees **Open the deal's review page** here, which leads to closing (below). For a draft, or a deal the reviewer has a stake in, there is no such page for them, and this page says why instead.
 
 ## Money
 

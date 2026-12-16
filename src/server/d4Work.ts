@@ -7,6 +7,7 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { closingGaps } from '../lib/dealLife.ts'
 import { complaintDue } from '../lib/complaint.ts'
+import { GATES, reviewPage } from '../lib/gate.ts'
 import {
   assignRefusal,
   BOARD_FLAG_LABEL,
@@ -24,6 +25,7 @@ import { appendAudit } from '../store/audit.ts'
 import type { Keyring } from '../store/crypto.ts'
 import { tx, type Db } from '../store/db.ts'
 import { sessionStillLive, type SessionUser } from './auth.ts'
+import { partiesOf, type DealRow } from './d2.ts'
 import { dealById, packOf, REAL_SINCE, type Q } from './d3Core.ts'
 import { closingFacts } from './d4Life.ts'
 import { enteringFacts, type Qualified } from './d5Closing.ts'
@@ -137,10 +139,10 @@ export function registerD4Work(app: FastifyInstance, d: D4WorkDeps) {
     ))
       await add(r.deal_id, { ...base, kind: 'kyc', subject: r.id, person: r.name, since: r.updated_at, note: 'The investing entity to confirm for this deal.' })
 
-    // company details (R-INV-*)
+    // company details (R-INV-*), only while a reviewer can decide them: not once the lead took the deal back to a draft, nor after it was rejected
     for (const r of await rows<{ id: string; deal_id: string; since: Date }>(
       `SELECT i.id, i.deal_id, coalesce((SELECT max(a.at)::timestamptz FROM audit a WHERE a.action = 'investee.submitted' AND a.entity_id = i.id::text), i.created_at) AS since
-         FROM investee i WHERE i.status = 'submitted'`,
+         FROM investee i JOIN deal d ON d.id = i.deal_id WHERE i.status = 'submitted' AND d.state NOT IN ('draft', 'rejected')`,
     ))
       await add(r.deal_id, { ...base, kind: 'investee', subject: r.id, since: r.since, note: 'The company sent its details.' })
 
@@ -470,8 +472,8 @@ export function registerD4Work(app: FastifyInstance, d: D4WorkDeps) {
     readTx(req.user!, async (c) => {
       const today = now().toISOString().slice(0, 10)
       const deals = (
-        await c.query<{ id: string; public_code: string; name: string | null; state: string; target_close: string | null; currency: string }>(
-          `SELECT id, public_code, draft->'basics'->>'name' AS name, state, to_char(target_close, 'YYYY-MM-DD') AS target_close,
+        await c.query<Pick<DealRow, 'lead_user' | 'syndicate_id' | 'draft'> & { id: string; public_code: string; name: string | null; state: string; target_close: string | null; currency: string }>(
+          `SELECT id, public_code, lead_user, syndicate_id, draft, draft->'basics'->>'name' AS name, state, to_char(target_close, 'YYYY-MM-DD') AS target_close,
                   coalesce(draft->'terms'->>'currency', 'GBP') AS currency
              FROM deal WHERE deleted_at IS NULL ORDER BY target_close NULLS LAST, created_at, id LIMIT 1000`,
         )
@@ -513,6 +515,8 @@ export function registerD4Work(app: FastifyInstance, d: D4WorkDeps) {
           received_minor: String(received),
           due_minor: String(due),
           closing_gaps: gaps,
+          // whether this reader can open the deal's review page, and if not why; null for anyone who is not a reviewer
+          review_page: GATES.canReviewDeals(req.user) ? reviewPage(req.user, req.user!.email, r.state, await partiesOf(c, r)) : null,
         })
       }
       return { deals: out }

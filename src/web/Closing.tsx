@@ -8,7 +8,7 @@ import { api } from './api.ts'
 import { useData } from './DealShared.tsx'
 import { LeadFinalAmounts, ReviewHandoff } from './Handoff.tsx'
 import { Problem, useRun } from './Investor.tsx'
-import { ReleaseSheet } from './Release.tsx'
+import { ReleaseSheet, type SheetDone } from './Release.tsx'
 
 const words = (o: Record<string, string>): Record<string, string> => Object.assign(Object.create(null) as Record<string, string>, o)
 const amount = (m: string, c: string) => money(BigInt(m), c)
@@ -439,6 +439,7 @@ function ReviewBank({ dealId, bank, onDone }: { dealId: string; bank: Bank; onDo
 export function ReviewClosing({ dealId, state, currency, onChange }: { dealId: string; state: string; currency: string; onChange: () => void }) {
   const decisions = useData<Decisions>(DECIDING.includes(state) ? `/api/review/deals/${dealId}/closing-decisions` : null)
   const tasks = useData<Tasks>(`/api/review/deals/${dealId}/closing-tasks`)
+  const [sheetDone, setSheetDone] = useState<SheetDone | null>(null)
   // the list reads again when the deal moves on elsewhere on the page (closing the deal ends stage ⑤ on the server)
   const seen = useRef(state)
   const reloadTasks = tasks.reload
@@ -525,9 +526,10 @@ export function ReviewClosing({ dealId, state, currency, onChange }: { dealId: s
       )}
       <Problem error={error} />
       {state === 'closing' && <ReviewHandoff dealId={dealId} onChange={() => void tasks.reload()} />}
-      {(state === 'closing' || state === 'settled') && (
-        // the sheet reads again when the stage or the account moves (a sheet is drawn up only at the payout stage, on a checked account)
-        <ReleaseSheet key={sheetKey} dealId={dealId} onChange={() => void tasks.reload()} />
+      {(state === 'closing' || state === 'settled') && (!!t || !!tasks.error) && (
+        // the sheet reads again when the stage or the account moves (a sheet is drawn up only at the payout stage, on a checked account).
+        // Not before the task list has answered or failed: its first answer changes the key, and would build the sheet again under an approval
+        <ReleaseSheet key={sheetKey} dealId={dealId} done={sheetDone} onDone={setSheetDone} onChange={() => void tasks.reload()} />
       )}
       {t?.tasks && (
         <>

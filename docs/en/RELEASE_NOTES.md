@@ -2,6 +2,35 @@
 
 Only what is built, tested and in the tagged version is listed. Format: [release notes template](release-notes-template.md).
 
+## v0.3.1 (2026-12-16): Fixes for reviewers: links to the review page that open, a to-do list without items nobody can act on, and a release sheet that keeps its message
+
+Three small faults in 0.3.0 are fixed. None of them changed an amount, an approval or who can see a deal.
+
+- **Review page link.** A deal's page under **Operations** showed **Open the deal's review page** on drafts and on deals the reviewer has a stake in, and the link led to a "not found" answer. The link is now there only when the page opens for that reviewer; otherwise the page says why. It also says so when the deal board does not load or does not list the deal.
+- **To-do list.** Company details waiting for a check stayed on the list when the deal had gone back to a draft or was rejected, where nobody could decide them. They now leave the list. If a deal that went back to a draft is submitted again, they return.
+- **Release sheet.** On a slow connection, the line that says the release sheet is approved or prepared could disappear. The approval itself was saved and the status was right. The line now stays.
+
+### Gates
+No change.
+
+### Warnings
+No change.
+
+### Calculations
+No change.
+
+### Other changes
+- Upgrading from 0.3.0 changes nothing in the database, the settings or the regime packs.
+- The static demo pack `bulma-demo-v0.3.1.tar.gz` shows the same scenario as before.
+- For people who build the demo pack themselves: its temporary database now uses port 45491 (55491 before), and no longer stops at random during the export.
+
+Checked on the release branch on 2026-12-16, run locally:
+- Unit and real-database tests: 1,521 of 1,521 pass.
+- Browser tests: 52 of 52 pass, and 6 of 6 on the static demo pack.
+- Test-plan cases due by this version: 239 of 239 have a passing test.
+- Deliberate code breakages: the 190 that the changes since 0.3.0 could affect were run, 190 of 190 caught (121 of them on the branch with the fixes, before it was merged). The last full run was on 2026-12-14, before 0.3.0: 2,801 of 2,801 caught.
+- Upgrade: a 0.3.0 database filled by that version's browser tests was started on this version; its 134 accounts stayed signed in, every page request was answered with the same status as before, and the audit log verified.
+
 ## v0.3.0 (2026-12-15): Close a deal: final amounts worked out with Goten, the payout to the company approved by a second person, and investment certificates
 
 A deal can now go all the way from set-up to closed. The lead decides for each investor who has not paid in full, the allocation is worked out in Goten and read back, the lead confirms the final amounts, a second person approves the release sheet before the company is paid, and each investor gets a certificate. The software still never moves money: the operator pays from its own bank and records it.

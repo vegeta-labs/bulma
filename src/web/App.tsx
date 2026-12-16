@@ -515,7 +515,7 @@ export function App() {
         {ready && !joining && user.roles.includes('reviewer') && inPath('/review') && <HoldsSection key={`h${path}`} dealId={inPath('/review')!} />}
         {ready && !joining && isStaff && path === '/ops' && <OpsHome me={user.id} reviewer={user.roles.includes('reviewer')} />}
         {ready && !joining && isStaff && path === '/ops/money' && <OpsMoney me={user.id} reviewer={user.roles.includes('reviewer')} />}
-        {ready && !joining && isStaff && inPath('/ops') && path !== '/ops/money' && <OpsDeal key={path} id={inPath('/ops')!} admin={isAdmin} reviewer={user.roles.includes('reviewer')} />}
+        {ready && !joining && isStaff && inPath('/ops') && path !== '/ops/money' && <OpsDeal key={path} id={inPath('/ops')!} admin={isAdmin} />}
         {ready && !joining && inPath('/invest') && <MyDealPage key={path} id={inPath('/invest')!} />}
         {ready && !joining && user.roles.includes('approver') && path === '/approvals' && <ApprovalQueue />}
         {ready && !joining && user.roles.includes('approver') && path === '/approvals' && <ChangeApprovalQueue />}

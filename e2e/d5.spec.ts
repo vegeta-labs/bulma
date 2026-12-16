@@ -930,11 +930,29 @@ test('TC-CLS-08 / TC-CLS-09 on screen: one reviewer prepares the release sheet a
   await expect(sheet.getByTestId('sheet-approve-refusal')).toHaveText('Someone other than the person who prepared the release sheet must approve it.')
   await expect(sheet.getByRole('button', { name: 'Approve the release sheet' })).toHaveCount(0)
   await readableInBothThemes(r, 'reviewer, release sheet prepared')
+  // the task list is slow, then does not load: no sheet to approve while it is awaited, and there is one once it has failed. Approving
+  // reads the list again; it loads this time and the sheet is built again, which still says what was done
+  const list = `**/api/review/deals/${dealId}/closing-tasks`
+  let failList = () => {}
+  const held = new Promise<void>((go) => (failList = go))
+  await s.route(list, async (route) => {
+    await held
+    await route.abort()
+  })
   await s.goto(`/review/${dealId}`)
   const ss = s.getByTestId('release-sheet')
-  await ss.getByRole('button', { name: 'Approve the release sheet' }).click()
-  await expect(ss.getByTestId('sheet-said')).toHaveText('The release sheet is approved.')
+  const sc = s.getByTestId('review-closing')
+  await expect(sc).toBeVisible()
+  await s.waitForTimeout(1_000)
+  await expect(ss).toHaveCount(0)
+  failList()
+  const approve = ss.getByRole('button', { name: 'Approve the release sheet' })
+  await expect(approve).toBeVisible()
+  await s.unroute(list)
+  await approve.click()
+  await expect(sc.getByRole('heading', { name: 'Closing tasks' })).toBeVisible()
   await expect(ss.getByTestId('sheet-status')).toHaveText('Approved: the company can be paid')
+  await expect(ss.getByTestId('sheet-said')).toHaveText('The release sheet is approved.')
   expect(await outbox(reviewer.email, 'A release sheet you prepared is approved')).toBe(1)
 
   // £1 more goes out than the sheet says: recorded, as one to sort out, and the deal stays closing
