@@ -12,9 +12,9 @@ import { BUILT_FROM, codeDiffers, commitProblem, inventory, noteSource, packPath
 import { holdLock, LOCK } from './lock.ts'
 import { clockProblem, moveCommand, offsetText } from './clock.ts'
 import { readTar, splitName, tarProblems, writeTar } from './tar.ts'
-import { companiesIn, fictionalHost, hostsIn, manifestProblems, manifestText, pdfStrings, scanText } from './pack.ts'
+import { accountsIn, companiesIn, fictionalHost, hostsIn, manifestProblems, manifestText, pdfStrings, scanText, scenarioAllows } from './pack.ts'
 
-const rules = { names: /forbidden-platform|owner-secret-place/i, companies: new Set(['Senzu Labs Ltd', 'Fictional Holder Ltd']) }
+const rules = { names: /forbidden-platform|owner-secret-place/i, companies: new Set(['Senzu Labs Ltd', 'Fictional Holder Ltd']), accounts: new Set(['00-11-22', '00112233']) }
 const bytes = (s: string) => Buffer.from(s, 'utf8')
 /** The glyph codes that draw `word` on a renderPdf page, from the letters its first line draws (each letter its own code). */
 async function glyphHex(pdf: Uint8Array, word: string): Promise<string> {
@@ -49,6 +49,23 @@ describe('demo pack: the scan of the final archive (plan 05 §5.7)', () => {
       'data/files/a/e.json: a "sessionId" value that is not a demo stand-in',
     ])
     expect(scanText('data/snapshot.js', '{"u":"100%","p":"%zz"}', rules)).toEqual([])
+  })
+
+  it("TC-DEMO-12 bank details outside the scenario are refused, as a field, in words, as a sort code or an IBAN; dates and ids are not", () => {
+    expect(accountsIn('{"sort_code":"00-11-22","account_number":"00112233","payer_account" : "87654321","iban":"DE1"}')).toEqual(['00-11-22', '00112233', '87654321', 'DE1'])
+    expect(accountsIn('Sort code: 20-30-40, Account number: 55556666 (version 1)')).toEqual(['20-30-40', '55556666'])
+    expect(accountsIn('GB29 NWBK 6016 1331 9268 19 or GB29NWBK60161331926819')).toEqual(['GB29 NWBK 6016 1331 9268 19', 'GB29NWBK60161331926819'])
+    expect(accountsIn('2026-10-19 2026-10-19T10:00:00Z 11-22-33-44 705ec560-0268-4b30-94f4-ea1b9fb8ee60 "account_number":""')).toEqual([])
+    expect(scanText('data/snapshot.js', '{"sort_code":"00-11-22","account_number":"00112233"}', rules)).toEqual([])
+    // never the value itself in the report
+    expect(scanText('data/snapshot.js', '{"account_number":"55556666"}', rules)).toEqual(['data/snapshot.js: bank details that are not in the scenario'])
+    expect(scanText('data/files/a/sheet.pdf', 'Sort code: 20%2D30%2D40', rules)).toEqual(['data/files/a/sheet.pdf: bank details that are not in the scenario'])
+  })
+
+  it("TC-DEMO-12 the companies and accounts the pack may show are the scenario's own, the closed deal's included, and the sandbox's payee", () => {
+    const { companies, accounts } = scenarioAllows()
+    expect([...companies].sort()).toEqual(['Dragon Radar Ltd', 'Fictional Holder Ltd', 'Kame House Ltd', 'Senzu Labs Ltd', 'Snake Way Logistics Ltd'])
+    expect([...accounts].sort()).toEqual(['00-00-00', '00-11-22', '00000000', '00112233', '12345678'])
   })
 
   it('TC-DEMO-12 only fictional hosts anywhere; library hosts only inside the built screens; bare domains outside code', () => {

@@ -22,18 +22,34 @@ export interface DemoInvestor {
 
 export interface DemoDraftDeal {
   company: string
+  /** Each company has its own, so a check passed for one is never reused for another (R-INV-04). */
+  registrationNumber: string
   /** Where the lead stops: a draft with some parts filled, or every part filled and sent for review. */
   stop: 'draft' | 'in_review'
 }
 
+/** An investor of the closed deal, by their mailbox among `investors`: paid in full, so the final investment is the commitment. */
+export interface DemoHolding {
+  mailbox: string
+  commitmentMinor: bigint
+  /** What the closing must come to, worked by hand (plan §8.1): the seed stops if the routes give anything else. */
+  receivedMinor: bigint
+  shares: bigint
+}
+
 export const DEMO_CURRENCY = 'GBP'
+
+/** The account every sample payment comes from; not a real one. */
+export const DEMO_PAYER_ACCOUNT = '12345678'
 
 export const demoScenario = {
   lead: { name: 'Bulma Briefs', mailbox: 'lead' },
   /** Approves the KYC checks and records the money; retired at the end of every run (plan §4.4). */
   reviewer: { name: 'Demo reviewer', mailbox: 'reviewer' },
+  /** Approves the closed deal's release sheet, which its preparer cannot (R-CLS-06); retired with the other. */
+  secondReviewer: { name: 'Second demo reviewer', mailbox: 'reviewer2' },
   syndicate: { name: 'Capsule Angels' },
-  investee: { company: 'Senzu Labs Ltd', contact: 'Korin', mailbox: 'korin' },
+  investee: { company: 'Senzu Labs Ltd', contact: 'Korin', mailbox: 'korin', registrationNumber: 'SAMPLE-00000001' },
   /** The live deal's link. The default link has no lead fee, so the seed opens this one (plan §3). */
   link: { name: 'Senzu lead fee', carryBps: 2_000, fee: { kind: 'percent', bps: 200, mode: 'on_top' } satisfies LinkFee },
   investors: [
@@ -44,7 +60,25 @@ export const demoScenario = {
   ] satisfies DemoInvestor[],
   /** Two more deals of the same lead, without investors, for the lead's story (plan §3, owner 2026-11-23). */
   otherDeals: [
-    { company: 'Dragon Radar Ltd', stop: 'draft' },
-    { company: 'Kame House Ltd', stop: 'in_review' },
+    { company: 'Dragon Radar Ltd', registrationNumber: 'SAMPLE-00000002', stop: 'draft' },
+    { company: 'Kame House Ltd', registrationNumber: 'SAMPLE-00000003', stop: 'in_review' },
   ] satisfies DemoDraftDeal[],
+  /** The lead's earlier deal, taken all the way to closed (plan §8). Krillin is not in it: his check on the live deal is his first. */
+  closedDeal: {
+    company: 'Snake Way Logistics Ltd',
+    contact: 'Princess Snake',
+    mailbox: 'snakeway',
+    registrationNumber: 'SAMPLE-00000004',
+    controller: { name: 'King Yemma', mailbox: 'yemma', ownershipBps: 10_000 },
+    link: { name: 'Snake Way lead fee' },
+    /** Fictional account details; the export checks that no others appear in the pack. */
+    bank: { sort_code: '00-11-22', account_number: '00112233' },
+    investors: [
+      { mailbox: 'goku', commitmentMinor: 1_500_000n, receivedMinor: 1_530_000n, shares: 10_000n },
+      { mailbox: 'yamcha', commitmentMinor: 3_000_000n, receivedMinor: 3_060_000n, shares: 20_000n },
+      { mailbox: 'tien', commitmentMinor: 750_000n, receivedMinor: 765_000n, shares: 5_000n },
+    ] satisfies DemoHolding[],
+    /** The lead pays the platform fee, so the company gets everything invested. */
+    wireMinor: 5_250_000n,
+  },
 } as const

@@ -2,6 +2,38 @@
 
 Only what is built, tested and in the tagged version is listed. Format: [release notes template](release-notes-template.md).
 
+## v0.4.0 (2026-12-17): A closed deal in the demo, and the approved release sheet stays on the review page after closing
+
+The demo used to stop before closing. It now has a fourth deal, Snake Way Logistics Ltd, taken all the way from launch to closed: three investors, £52,500.00 paid to the company, and an investment certificate for each of them. Like the rest of the demo, the company, the people and the money are made up.
+
+- **Demo deal in the sandbox.** **Add demo deal** (or `BULMA_DEMO_DEAL=1`) now adds four deals. The closed one goes through the same steps as a real one, including the allocation worked out with Goten and a release sheet prepared by one reviewer and approved by another. The other three deals are as before. See [Walk the sandbox](use/getting-started.md#a-ready-made-demo-deal).
+- **A sandbox that already has the demo does not get the fourth deal.** The demo can be added only once, and upgrading does not change it. To see the closed deal, set up a new sandbox.
+- **Static demo pack.** `bulma-demo-v0.4.0.tar.gz` has three more pages: the closed deal as the lead, the reviewer and an investor see it. The documents open one by one; **Download all your documents for this investment** is not in the pack and says so.
+- **Release sheet after the payout.** On every deal, the review page now keeps the approved release sheet once the company is paid and after the deal is closed. Before, it disappeared on closing, and until then it still said that the company could be paid. It is read only and says only what was approved; the payout record on the same page says what was paid.
+
+### Gates
+- Who can see or do what on ordinary deals is unchanged.
+- Adding the demo deal is now also refused, before anything is made, when the platform fee settings are outside what Goten can calculate, when the deal sheet must be signed as a deed outside the site, or when a compliance hold covers the whole instance. The page says which one it is.
+- The demo now uses two reviewers of its own. Both are retired as soon as the demo is added, even if an admin has taken their role away meanwhile.
+- When the demo is removed, the links sent to the people who control a demo company stop working too.
+
+### Warnings
+No change. The certificates in the demo use the instance's current wording; the one shipped is placeholder text.
+
+### Calculations
+No change.
+
+### Other changes
+- Upgrading from 0.3.1 changes nothing in the database, the settings or the regime packs.
+- To-do list: a release sheet that nobody approved leaves the list as soon as a payout on the deal has to be sorted out, and does not come back once that payout is accepted. Before, it stayed there although nobody could approve it any more.
+
+Checked on the release branch on 2026-12-17, run locally:
+- Unit and real-database tests: 1,534 of 1,534 pass.
+- Browser tests: 53 of 53 pass, and 7 of 7 on the static demo pack.
+- Test-plan cases due by this version: 239 of 239 have a passing test.
+- Deliberate code breakages: the 536 that the changes since 0.3.1 could affect were run and all are caught, two of them only after their tests were made stricter. The last full run was on 2026-12-14, before 0.3.0: 2,801 of 2,801 caught.
+- Upgrade: a 0.3.1 database filled by that version's browser tests and its three-deal demo was started on this version; its 140 accounts stayed signed in, every page request was answered with the same status as before, and the audit log verified. This was done before the last review fixes, none of which touches the database layout.
+
 ## v0.3.1 (2026-12-16): Fixes for reviewers: links to the review page that open, a to-do list without items nobody can act on, and a release sheet that keeps its message
 
 Three small faults in 0.3.0 are fixed. None of them changed an amount, an approval or who can see a deal.

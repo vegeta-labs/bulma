@@ -1,6 +1,6 @@
-// Test only: Goten's own engine (decision K: `@vegeta/deal-calc`, pinned in `vendor/goten/`) turning an exported allocation
+// For the demo seed and the tests only: Goten's own engine (decision K: `@vegeta/deal-calc`, pinned in `vendor/goten/`) turning an exported allocation
 // request into a result file by the steps Goten's page takes: hash the projection, parse and check the request, allocate,
-// write the result. The stand-in in `gotenStandIn.ts` stays for screens that need a result Goten would not give.
+// write the result. An ordinary deal's allocation is exported and imported by a person (R-CLS-03). The stand-in in `testing/gotenStandIn.ts` stays for screens that need a result Goten would not give.
 import { allocate } from '@vegeta/deal-calc/allocation'
 import { buildResult, hashProjection, parseRequest } from '@vegeta/deal-calc/handoff'
 import type { Currency } from '@vegeta/deal-calc/money'

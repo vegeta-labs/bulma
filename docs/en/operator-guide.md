@@ -127,7 +127,7 @@ On the deal's operations page, **Refunds after the final amounts** lists what th
 
 ### The release sheet and the payout
 
-At the payout stage, once the company's account is checked, **Release sheet** shows what the system draws up: the deal, the payee, the account with its version, the amount, the day the lead confirmed the final amounts, a fingerprint, and how many payments were recorded by hand without a matching bank line. Click **Prepare the release sheet**. Someone else then clicks **Approve the release sheet**; if they cannot, the reason shows instead. Anything that changes after that, such as a reversal, a new account or a hold, voids the sheet and emails both of them. The draft then shows again.
+At the payout stage, once the company's account is checked, **Release sheet** shows what the system draws up: the deal, the payee, the account with its version, the amount, the day the lead confirmed the final amounts, a fingerprint, and how many payments were recorded by hand without a matching bank line. Click **Prepare the release sheet**. Someone else then clicks **Approve the release sheet**; if they cannot, the reason shows instead. Anything that changes after that, such as a reversal, a new account or a hold, voids the sheet and emails both of them. The draft then shows again. Once the company is paid, the review page keeps the approved sheet, read only, also after the deal is closed: it says what was approved, and the payout record on the same page says what was paid.
 
 Pay the company from your bank. Then, under **Payout to the company**, give **Paid on**, **Amount** and **How you know it went** (the bank's reference or statement line), and click **Record the payout**.
 

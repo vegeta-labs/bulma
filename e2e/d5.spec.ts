@@ -11,7 +11,7 @@ import { money } from '../src/lib/dealSheet.ts'
 import { NOT_EQUITY, priceWords, sharesWords } from '../src/lib/postClose.ts'
 import { renderPdf } from '../src/server/pdf.ts'
 import { pdfText } from '../src/server/pdfText.ts'
-import { realGoten } from '../src/testing/gotenEngine.ts'
+import { realGoten } from '../src/demo/gotenEngine.ts'
 import { fakeGoten } from '../src/testing/gotenStandIn.ts'
 import {
   address,
@@ -953,6 +953,7 @@ test('TC-CLS-08 / TC-CLS-09 on screen: one reviewer prepares the release sheet a
   await expect(sc.getByRole('heading', { name: 'Closing tasks' })).toBeVisible()
   await expect(ss.getByTestId('sheet-status')).toHaveText('Approved: the company can be paid')
   await expect(ss.getByTestId('sheet-said')).toHaveText('The release sheet is approved.')
+  await expect(ss.getByRole('button')).toHaveCount(0) // approved, still closing: not offered again
   expect(await outbox(reviewer.email, 'A release sheet you prepared is approved')).toBe(1)
 
   // £1 more goes out than the sheet says: recorded, as one to sort out, and the deal stays closing
@@ -1018,12 +1019,24 @@ test('TC-CLS-08 / TC-CLS-09 on screen: one reviewer prepares the release sheet a
   await expect(pay.getByTestId('payout-status').last()).toHaveText('In order')
   await expect(pay.getByTestId('record-payout')).toHaveCount(0)
   // read only once settled: the sheet, and the task list with stage ④ ended
-  await expect(sheet.getByTestId('sheet-status')).toHaveText('Approved: the company can be paid')
-  await expect(sheet.getByRole('button')).toHaveCount(0)
+  await sheetReadOnly(r, wire)
   await expect(rc.getByTestId('task').and(rc.locator('[data-stage="payout"]')).getByTestId('task-status')).toHaveText('Done')
   await expect(rc.getByTestId('return-to-live')).toHaveCount(0)
   expect(await outbox(lead.email, 'Your deal is settled')).toBe(1)
   await readableInBothThemes(r, 'reviewer, settled')
+  // a sheet nobody approved (its payout was accepted as an exception) is not shown as one
+  const url = `**/api/review/deals/${dealId}/release-sheet`
+  await r.route(url, async (route) => {
+    const got = await route.fetch()
+    const body = (await got.json()) as { sheet: object }
+    await route.fulfill({ response: got, json: { ...body, sheet: { ...body.sheet, status: 'prepared', approved_at: null } } })
+  })
+  const answered = r.waitForResponse(url)
+  await r.reload()
+  await answered
+  await expect(rc.getByRole('heading', { name: 'Closing tasks' })).toBeVisible()
+  await expect(sheet).toHaveCount(0)
+  await r.unroute(url)
 })
 
 test('TC-CLS-08 / TC-CLS-09 on screen: cancelling with an open release sheet needs the word that no money went out; a payout recorded after the cancellation brings the deal back to closing; a second reviewer brings one person back; the payout is accepted only on final amounts confirmed again', async ({
@@ -1108,6 +1121,68 @@ test('TC-CLS-08 / TC-CLS-09 on screen: cancelling with an open release sheet nee
   await expect(s.getByTestId('payout-status')).toHaveText('Accepted')
   await expect(s.getByTestId('payout-resolution')).toHaveText('Accepted: The company was paid for Fiona alone')
   await expect(s.getByTestId('restore')).toHaveCount(0)
+  // TC-CLS-08: settled with no approved sheet, so none is shown
+  await expect(s.getByTestId('review-closing').getByRole('heading', { name: 'Closing tasks' })).toBeVisible()
+  await s.waitForLoadState('networkidle')
+  await expect(s.getByTestId('release-sheet')).toHaveCount(0)
+})
+
+/** TC-CLS-08: once the company is paid the sheet says what was approved, nothing about the payment, and offers nothing to do. */
+async function sheetReadOnly(page: Page, wire: bigint) {
+  const sheet = page.getByTestId('release-sheet')
+  await expect(sheet.getByTestId('sheet-status')).toHaveText('Approved')
+  await expect(sheet.getByTestId('sheet-payee')).toHaveText('Seedling Ltd')
+  await expect(sheet.getByTestId('sheet-account')).toHaveText('Sort code: 10-20-30, Account number: 11112222 (version 1, as checked)')
+  await expect(sheet.getByTestId('sheet-amount')).toHaveText(gbp(wire))
+  await expect(sheet).toContainText(/Prepared on \d{4}-\d\d-\d\d, approved on \d{4}-\d\d-\d\d/)
+  await expect(sheet.locator('dt')).toHaveText(['Deal', 'Company', 'Account', 'Amount', 'Final amounts', 'Fingerprint'])
+  await expect(sheet.getByRole('button')).toHaveCount(0)
+  await expect(sheet.getByTestId('sheet-said')).toHaveCount(0)
+  await expect(sheet).not.toContainText(/can be paid|One person prepares it/)
+}
+
+test('TC-CLS-08 on screen: the company is paid £1 more than approved and a second person accepts it; the settled deal shows the approved amount on the release sheet and the paid one on the payout record', async ({
+  browser,
+}) => {
+  test.setTimeout(240_000)
+  const { r, sheet, dealId, wire } = await atPayoutStage(browser)
+  const s = (await staff(browser, 'second', ['reviewer'])).page
+  await sheet.getByRole('button', { name: 'Prepare the release sheet' }).click()
+  await expect(sheet.getByTestId('sheet-status')).toHaveText('Waiting for a second person')
+  await s.goto(`/review/${dealId}`)
+  await s.getByTestId('release-sheet').getByRole('button', { name: 'Approve the release sheet' }).click()
+  await expect(s.getByTestId('release-sheet').getByTestId('sheet-status')).toHaveText('Approved: the company can be paid')
+  await r.reload()
+  const f = r.getByTestId('record-payout')
+  await f.getByLabel(/^Amount/).fill(pounds(wire + 100n))
+  await f.getByLabel(/^How you know it went/).fill('Statement line SEED-PAY-1')
+  await f.getByRole('button', { name: 'Record the payout' }).click()
+  await expect(r.getByTestId('payout-status')).toHaveText('To sort out')
+  // the first reviewer's page was opened while closing; its release sheet is answered only after the deal is settled
+  const url = `**/api/review/deals/${dealId}/release-sheet`
+  let answer = () => {}
+  const settled = new Promise<void>((go) => (answer = go))
+  await r.route(url, async (route) => {
+    await settled
+    await route.continue()
+  })
+  const asked = r.waitForRequest(url)
+  await r.reload()
+  await asked
+  await s.reload()
+  const ex = s.getByTestId('payout-exception')
+  await ex.getByLabel('Your reason').fill('Rounded up by the bank, agreed with the company')
+  await ex.getByRole('button', { name: 'Accept the payout' }).click()
+  await expect(s.getByTestId('review-state')).toHaveText('Company paid')
+  answer()
+  await sheetReadOnly(r, wire)
+  await expect(r.getByTestId('review-state')).toHaveText('Closing')
+  await s.reload()
+  await sheetReadOnly(s, wire)
+  await expect(s.getByTestId('payout')).toHaveCount(1)
+  await expect(s.getByTestId('payout')).toContainText(gbp(wire + 100n))
+  await expect(s.getByTestId('payout-status')).toHaveText('Accepted')
+  await expect(s.getByTestId('payout-reasons')).toHaveText('The amount differs from the release sheet.')
 })
 
 /** From the payout stage to `settled` through the screens: one reviewer prepares, a second approves, the right payout is recorded. */
@@ -1132,7 +1207,8 @@ test('TC-CLS-06 / TC-CLS-10 / TC-ADM-06 / TC-COM-03 / TC-KYC-06 on screen: once 
   browser,
 }) => {
   test.setTimeout(420_000)
-  const { lead, dealId, fiona, pat, r } = await settledDeal(browser)
+  const { lead, dealId, fiona, pat, r, wire } = await settledDeal(browser)
+  await sheetReadOnly(r, wire)
   const ac = r.getByTestId('review-after-close')
   const row = (name: string) => ac.getByTestId('document-row').filter({ hasText: name })
   await expect(ac.getByTestId('document-row')).toHaveCount(2)
@@ -1266,7 +1342,10 @@ test('TC-CLS-06 / TC-CLS-10 / TC-ADM-06 / TC-COM-03 / TC-KYC-06 on screen: once 
   await ac.getByRole('button', { name: 'Yes, close the deal' }).click()
   await expect(r.getByTestId('review-state')).toHaveText('Closed')
   await expect(ac.getByTestId('close-deal')).toHaveCount(0)
+  // the open page reads its task list again, before any reload
   await expect(r.getByTestId('task').and(r.locator('[data-stage="documents"]')).getByTestId('task-status')).toHaveText('Done')
+  await r.reload()
+  await sheetReadOnly(r, wire)
   expect(await outbox(lead.email, 'Your deal is closed')).toBe(1)
   // the tax slot stays open after the close
   await expect(ft.getByLabel(/^Add the right file/)).toBeVisible()

@@ -12,7 +12,7 @@ import { tx } from '../store/db.ts'
 import { insertPack } from '../store/packs.ts'
 import { createTestDb, type TestDb } from '../store/testdb.ts'
 import { buildServer } from './app.ts'
-import { demoOnStart, demoSeedRefusals, seedDemo } from './demoSeed.ts'
+import { demoOnStart, demoSeedRefusals, mailedToken, seedDemo } from './demoSeed.ts'
 import { PART_SINCE } from './d4Panel.ts'
 import { pdfText } from './pdfText.ts'
 import { createSession, createUser, currentStaff, grantRole } from './auth.ts'
@@ -185,7 +185,7 @@ describe('demo run and the switch to the real mode', () => {
 })
 
 describe('demo accounts (R-DEMO-08)', () => {
-  const everyAccount = (a: DemoAccounts) => [a.lead, ...a.investors, a.reviewer]
+  const everyAccount = (a: DemoAccounts) => [a.lead, ...a.investors, a.reviewer, a.secondReviewer]
 
   it('TC-DEMO-08 an account is demo only from its making by a run being added; an existing account is never moved into a run', async () => {
     await clearRuns()
@@ -233,7 +233,7 @@ describe('demo accounts (R-DEMO-08)', () => {
     expect((await runs()).find((r) => r.id === run.id)!.state).toBe('retired')
   })
 
-  it('TC-DEMO-08 the run makes its accounts: random passwords kept nowhere, no staff, the reviewer alone has a role and two-step', async () => {
+  it('TC-DEMO-08 the run makes its accounts: random passwords kept nowhere, no staff, the two reviewers alone have a role and two-step', async () => {
     await clearRuns()
     const admin = await tx(t.app, (c) =>
       createUser(c, t.keyring, { email: 'demo-acc-admin@example.test', name: 'Admin', password: 'a long enough password 1', by: null }),
@@ -259,17 +259,18 @@ describe('demo accounts (R-DEMO-08)', () => {
           [run.id],
         )
       ).rows
-      expect(rows).toHaveLength(6)
+      expect(rows).toHaveLength(7)
       const passwords = everyAccount(a).map((x) => x.password)
-      expect(new Set(passwords).size).toBe(6)
+      expect(new Set(passwords).size).toBe(7)
+      expect(a.secondReviewer.mfaSecret.equals(a.reviewer.mfaSecret)).toBe(false)
       for (const x of everyAccount(a)) {
         const row = rows.find((r) => r.id === x.id)!
         expect(row).toMatchObject({
           demo_run: run.id,
           must_change_password: false,
           verified: true,
-          mfa: x === a.reviewer,
-          roles: x === a.reviewer ? ['reviewer'] : [],
+          mfa: x === a.reviewer || x === a.secondReviewer,
+          roles: x === a.reviewer || x === a.secondReviewer ? ['reviewer'] : [],
         })
         expect(x.email).toContain(`run-${run.id.slice(0, 8)}.demo.invalid`)
         expect(x.password.length).toBeGreaterThanOrEqual(20)
@@ -286,9 +287,10 @@ describe('demo accounts (R-DEMO-08)', () => {
           rows.map((r) => r.id),
         ])
       ).rows
-      expect(made.map((m) => m.actor)).toEqual(Array(6).fill(admin))
+      expect(made.map((m) => m.actor)).toEqual(Array(7).fill(admin))
       // never staff: not counted, cannot take a role through the screens, and the database refuses admin and approver anyway
-      expect((await currentStaff(t.app)).map((s) => s.userId)).not.toContain(a.reviewer.id)
+      const staffNow = (await currentStaff(t.app)).map((s) => s.userId)
+      for (const x of [a.reviewer, a.secondReviewer]) expect(staffNow).not.toContain(x.id)
       await t.owner.query("INSERT INTO role_grant (user_id, role) VALUES ($1, 'admin')", [admin])
       const token = await createSession(t.app, t.keyring, admin, 1)
       const who = { id: admin, sessionHmac: t.keyring.hmac(`session\0${token}`) }
@@ -341,6 +343,28 @@ describe('demo accounts (R-DEMO-08)', () => {
     expect(await verifyAudit(t.owner, t.keyring)).toMatchObject({ ok: true })
   })
 
+  it('TC-DEMO-08 the second reviewer is retired with the first when the run ends, also when an admin took its role away meanwhile', async () => {
+    await clearRuns()
+    const run = await beginDemoRun(t.app, t.keyring, { by: null, via: 'env' })
+    const a = await addDemoAccounts(t.app, t.keyring, run.id, null)
+    const r = a.secondReviewer
+    const live = await signIn(r.email, r.password, codeAt(r.mfaSecret, stepOf(Date.now())))
+    expect(live.statusCode).toBe(200)
+    await t.owner.query('DELETE FROM role_grant WHERE user_id = $1', [r.id])
+    await endDemoRun(t.app, t.keyring, run, { ok: true })
+    expect((await me(cookieOf(live))).statusCode).toBe(401)
+    expect((await signIn(r.email, r.password, codeAt(r.mfaSecret, stepOf(Date.now()) + 1))).statusCode).toBe(401)
+    for (const x of [a.reviewer, r]) {
+      const row = (await t.owner.query('SELECT password_hash, mfa_secret, disabled_at FROM user_account WHERE id = $1', [x.id])).rows[0]
+      expect(row).toMatchObject({ password_hash: null, mfa_secret: null })
+      expect(row.disabled_at).not.toBeNull()
+      expect((await t.owner.query('SELECT 1 FROM role_grant WHERE user_id = $1', [x.id])).rowCount).toBe(0)
+      expect(await actions(x.id)).toContain('demo.account_retired')
+    }
+    for (const x of [a.lead, ...a.investors])
+      expect((await t.owner.query('SELECT disabled_at FROM user_account WHERE id = $1', [x.id])).rows[0].disabled_at).toBeNull()
+  })
+
   it('TC-DEMO-08 a failed run retires every account it made; the next run makes new ones', async () => {
     await clearRuns()
     let made: DemoAccounts | undefined
@@ -377,7 +401,7 @@ describe('demo seed', () => {
     })
   })
 
-  it('TC-DEMO-03 one click adds the scenario through the routes: three deals at their stops, four investors at their steps, totals as worked by hand', async () => {
+  it('TC-DEMO-03 one click adds the scenario through the routes: four deals at their stops, four investors at their steps, totals as worked by hand', async () => {
     await clearRuns()
     expect((await t.owner.query('SELECT 1 FROM fee_config')).rowCount).toBe(0)
     // an operator asking for every company field: the seed fills them (fictional), it is not stopped by them
@@ -389,7 +413,7 @@ describe('demo seed', () => {
     // the operator never set a platform fee: a sample one, audited as the demo's (owner 2026-11-23)
     expect(s.sampleFee).toBe(true)
     expect(await actions(s.runId)).toEqual(['demo.started.button', 'demo.accounts_added', 'demo.sample_fee', 'demo.added'])
-    // three deals of one lead, in the one syndicate, all on the demo side
+    // four deals of one lead, in the one syndicate, all on the demo side
     const deals = (
       await t.owner.query<{ id: string; state: string; name: string; demo_run: string; syndicate: string }>(
         "SELECT d.id, d.state, d.draft->'company'->>'legal_name' AS name, d.demo_run, s.name AS syndicate FROM deal d JOIN syndicate s ON s.id = coalesce(d.syndicate_id, (d.draft->'basics'->'syndicate'->>'id')::uuid) WHERE d.lead_user = $1 ORDER BY d.created_at",
@@ -397,10 +421,13 @@ describe('demo seed', () => {
       )
     ).rows
     expect(deals.map((d) => [d.name, d.state, d.syndicate, d.demo_run])).toEqual([
+      ['Snake Way Logistics Ltd', 'closed', 'Capsule Angels', s.runId],
       ['Senzu Labs Ltd', 'live', 'Capsule Angels', s.runId],
       ['Dragon Radar Ltd', 'draft', 'Capsule Angels', s.runId],
       ['Kame House Ltd', 'in_review', 'Capsule Angels', s.runId],
     ])
+    // the closed deal's one person counts as controlling the company at any ownership threshold, 100% included
+    expect((await t.owner.query('SELECT c.kind FROM investee_controller c JOIN investee i ON i.id = c.investee_id WHERE i.deal_id = $1', [s.deals.closed])).rows).toEqual([{ kind: 'controller' }])
     const link = await one<{ label: string; carry_bps: number; fee_kind: string; fee_bps: number; fee_mode: string }>(
       'SELECT label, carry_bps, fee_kind, fee_bps, fee_mode FROM invite_link WHERE deal_id = $1 AND NOT is_default',
       [s.deals.live],
@@ -430,18 +457,19 @@ describe('demo seed', () => {
     expect(
       (
         await t.owner.query('SELECT DISTINCT c.demo_run FROM investee i JOIN investee_company c ON c.id = i.company_id WHERE i.deal_id = ANY($1)', [
-          [s.deals.live, s.deals.inReview],
+          [s.deals.live, s.deals.inReview, s.deals.closed],
         ])
       ).rows,
     ).toEqual([{ demo_run: s.runId }])
-    const rv = s.accounts.reviewer
-    expect(
-      (await t.owner.query('SELECT 1 FROM syndicate_member WHERE user_id = $1 UNION ALL SELECT 1 FROM deal_member WHERE user_id = $1', [rv.id])).rowCount,
-    ).toBe(0)
-    expect(
-      (await t.owner.query("SELECT 1 FROM deal WHERE lead_user = $1 AND draft::text ILIKE '%' || $2 || '%'", [s.accounts.lead.id, rv.email])).rowCount,
-    ).toBe(0)
-    expect((await one<{ disabled: boolean }>('SELECT disabled_at IS NOT NULL AS disabled FROM user_account WHERE id = $1', [rv.id])).disabled).toBe(true)
+    for (const rv of [s.accounts.reviewer, s.accounts.secondReviewer]) {
+      expect(
+        (await t.owner.query('SELECT 1 FROM syndicate_member WHERE user_id = $1 UNION ALL SELECT 1 FROM deal_member WHERE user_id = $1', [rv.id])).rowCount,
+      ).toBe(0)
+      expect(
+        (await t.owner.query("SELECT 1 FROM deal WHERE lead_user = $1 AND draft::text ILIKE '%' || $2 || '%'", [s.accounts.lead.id, rv.email])).rowCount,
+      ).toBe(0)
+      expect((await one<{ disabled: boolean }>('SELECT disabled_at IS NOT NULL AS disabled FROM user_account WHERE id = $1', [rv.id])).disabled).toBe(true)
+    }
     // the whole audit chain still holds, and mail went only to the sandbox outbox
     expect((await verifyAudit(t.owner, t.keyring)).ok).toBe(true)
     expect((await t.owner.query("SELECT 1 FROM notification_outbox WHERE mode <> 'sandbox'")).rowCount).toBe(0)
@@ -470,6 +498,184 @@ describe('demo seed', () => {
       expect(pages).toBeGreaterThan(0)
       expect((await pdfText(r.rawPayload)).filter((line) => line.includes('SAMPLE — fictional'))).toHaveLength(pages)
     }
+  }, 120_000)
+
+  it('TC-DEMO-03 the closed deal as worked by hand: investments, shares, money in and out, two people on the release sheet, five stages done, three certificates, no check borrowed from it', async () => {
+    await clearRuns()
+    const s = await seedDemo(app, t.app, t.keyring, { by: admin, via: 'button' })
+    const deal = s.deals.closed
+    const as = async (who: { email: string; password: string }) => {
+      const cookie = cookieOf(await signIn(who.email, who.password))
+      return (url: string) => app.inject({ method: 'GET', url, headers: { cookie } })
+    }
+    const lead = await as(s.accounts.lead)
+    const after = (await lead(`/api/deals/${deal}/after-close`)).json()
+    expect(after.state).toBe('closed')
+    expect(after.people.map((p: Record<string, unknown>) => [p.investor, p.received_minor, p.final_fees_minor, p.invested_minor, p.carry_bps])).toEqual([
+      ['Son Goku', '1530000', '30000', '1500000', 2000],
+      ['Yamcha', '3060000', '60000', '3000000', 2000],
+      ['Tien', '765000', '15000', '750000', 2000],
+    ])
+    expect(after.totals).toEqual({ received_minor: '5355000', final_fees_minor: '105000', invested_minor: '5250000' })
+    expect(after.signed_agreement).toMatchObject({ name: 'sample-signed-agreement.pdf' })
+    const tasks = (await lead(`/api/deals/${deal}/closing-tasks`)).json()
+    expect(tasks.tasks.map((x: Record<string, unknown>) => [x.stage, x.status])).toEqual(
+      ['amounts', 'company_papers', 'signing', 'payout', 'documents'].map((x) => [x, 'done']),
+    )
+    expect(tasks.bank_account.current).toMatchObject({ holder: 'Snake Way Logistics Ltd', account_fields: { sort_code: '00-11-22', account_number: '00112233' }, status: 'verified' })
+    // the release sheet: one prepares, the other approves; the payout is the sheet's amount, with nothing to sort out
+    const [a, b] = [s.accounts.reviewer.id, s.accounts.secondReviewer.id]
+    expect((await t.owner.query('SELECT prepared_by, approved_by, voided_at, amount_minor::text FROM release_sheet WHERE deal_id = $1', [deal])).rows).toEqual([
+      { prepared_by: a, approved_by: b, voided_at: null, amount_minor: '5250000' },
+    ])
+    expect((await t.owner.query('SELECT amount_minor::text, exception FROM disbursement WHERE deal_id = $1', [deal])).rows).toEqual([
+      { amount_minor: '5250000', exception: 'none' },
+    ])
+    for (const table of ['refund_todo', 'refund_payment'])
+      expect([table, (await t.owner.query(`SELECT 1 FROM ${table} WHERE participation_id IN (SELECT id FROM participation WHERE deal_id = $1)`, [deal])).rowCount]).toEqual([table, 0])
+    expect((await t.owner.query('SELECT 1 FROM certificate WHERE deal_id = $1', [deal])).rowCount).toBe(3)
+    // Goku's own page and each of his files
+    const goku = await as(s.accounts.investors[0]!)
+    const mine = (await goku(`/api/my/deals/${deal}`)).json()
+    expect(mine.investment_records[0]).toMatchObject({ share_price_micros: '1500000', micro_shares: '10000000000', state: 'closed' })
+    const p = (await one<{ id: string }>('SELECT id FROM participation WHERE deal_id = $1 AND user_id = $2', [deal, s.accounts.investors[0]!.id])).id
+    for (const f of ['certificate', 'signed-agreement']) {
+      const r = await goku(`/api/my/participations/${p}/${f}`)
+      expect([f, r.statusCode, r.headers['content-type']]).toEqual([f, 200, 'application/pdf'])
+    }
+    // the files mailed links brought in carry the sample mark too, and so does the agreement
+    const marked = (
+      await t.owner.query<{ id: string; scope: string; storage_key: string; key_id: string; wrapped_key: Buffer }>(
+        `SELECT f.id, f.scope, f.storage_key, f.key_id, f.wrapped_key FROM stored_file f
+          WHERE f.owner_id = $1 AND f.scope = 'signed_agreement' OR f.owner_id IN (SELECT id FROM investee WHERE deal_id = $1)
+             OR f.owner_id IN (SELECT c.id FROM investee_controller c JOIN investee i ON i.id = c.investee_id WHERE i.deal_id = $1)`,
+        [deal],
+      )
+    ).rows
+    expect(marked.map((f) => f.scope).sort()).toEqual([...Array(2).fill('controller_kyc'), ...Array(3).fill('investee_verification'), 'signed_agreement'])
+    const storage = (app as unknown as { sandboxStorage: { get(k: string): Promise<Buffer | null> } }).sandboxStorage
+    for (const f of marked) {
+      const bytes = t.keyring.decrypt(f.key_id, f.wrapped_key, (await storage.get(f.storage_key))!)
+      const pages = (await PDFDocument.load(bytes)).getPageCount()
+      expect((await pdfText(bytes)).filter((line) => line.includes('SAMPLE — fictional'))).toHaveLength(pages)
+    }
+    // the checked company is not taken for another: each has its own number, and the other two still wait for their own check
+    const checks = (
+      await t.owner.query<{ name: string; number: string; status: string }>(
+        'SELECT c.legal_name AS name, c.registration_number AS number, i.status FROM investee i JOIN investee_company c ON c.id = i.company_id WHERE i.deal_id = ANY($1) ORDER BY c.legal_name',
+        [[s.deals.live, s.deals.inReview, deal]],
+      )
+    ).rows
+    expect(checks.map((c) => [c.name, c.status])).toEqual([
+      ['Kame House Ltd', 'waiting'],
+      ['Senzu Labs Ltd', 'waiting'],
+      ['Snake Way Logistics Ltd', 'approved'],
+    ])
+    expect(new Set(checks.map((c) => c.number)).size).toBe(3)
+  }, 120_000)
+
+  it('TC-DEMO-03 a second add is refused while the first stands, with the reason', async () => {
+    await expect(seedDemo(app, t.app, t.keyring, { by: admin, via: 'button' })).rejects.toThrow(/demo deal/i)
+  })
+
+  const DRAFT_FEE = { rate_bps: 500, min_minor: '50000', max_minor: '2500000', surcharge_threshold_minor: '0', surcharge_bps: 0 }
+  const setFee = (f: typeof DRAFT_FEE) =>
+    t.owner.query(
+      'INSERT INTO fee_config (id, version, rate_bps, min_minor, max_minor, surcharge_threshold_minor, surcharge_bps, changed_by) VALUES (gen_random_uuid(), (SELECT coalesce(max(version), 0) + 1 FROM fee_config), $1, $2, $3, $4, $5, $6)',
+      [f.rate_bps, f.min_minor, f.max_minor, f.surcharge_threshold_minor, f.surcharge_bps, admin],
+    )
+  const setSheet = (deed: boolean) =>
+    t.owner.query(
+      "INSERT INTO document_template (id, kind, version, body, needs_deed, is_placeholder, sha256) SELECT gen_random_uuid(), kind, version + 1, body, $1, is_placeholder, sha256 FROM document_template WHERE kind = 'deal_sheet' ORDER BY version DESC LIMIT 1",
+      [deed],
+    )
+  it.each([
+    {
+      why: 'The platform fee settings are outside what Goten can calculate',
+      set: () => setFee({ ...DRAFT_FEE, max_minor: '9223372036854775807' }),
+      undo: () => setFee(DRAFT_FEE),
+    },
+    { why: 'must be signed as a deed', set: () => setSheet(true), undo: () => setSheet(false) },
+    {
+      why: 'A compliance hold covers the whole instance',
+      set: () => t.owner.query("INSERT INTO compliance_hold (id, level, reason, applied_by, single_admin_exception) VALUES (gen_random_uuid(), 'instance', 'Checking.', $1, true)", [admin]),
+      undo: () => t.owner.query("UPDATE compliance_hold SET released_at = clock_timestamp(), released_by = $1 WHERE level = 'instance' AND released_at IS NULL", [admin]),
+    },
+  ])('TC-DEMO-03 what would stop the closed deal half-way refuses before anything is made ($why)', async ({ why, set, undo }) => {
+    await clearRuns()
+    const made = async () => await one('SELECT (SELECT count(*) FROM user_account) AS u, (SELECT count(*) FROM demo_run) AS r, (SELECT count(*) FROM stored_file) AS f, (SELECT count(*) FROM deal) AS d')
+    expect(await demoSeedRefusals(t.app)).toEqual([])
+    const before = await made()
+    await set()
+    try {
+      await expect(seedDemo(app, t.app, t.keyring, { by: admin, via: 'button' })).rejects.toThrow(why)
+      expect(await made()).toEqual(before)
+    } finally {
+      await undo()
+    }
+    expect(await demoSeedRefusals(t.app)).toEqual([])
+  })
+
+  it.each([
+    { at: "the controller's link is out", table: 'investee_controller', when: "BEFORE UPDATE ON investee_controller FOR EACH ROW WHEN (NEW.status = 'submitted')" },
+    { at: 'the payout is recorded', table: 'certificate', when: 'BEFORE INSERT ON certificate FOR EACH ROW' },
+  ])('TC-DEMO-04 a run failing once $at is retired whole: no account, no file, and no mailed link works; the next run is new', async ({ table, when }) => {
+    await clearRuns()
+    await t.owner.query(`CREATE FUNCTION test_stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'stopped here'; END $$`)
+    await t.owner.query(`CREATE TRIGGER test_stop ${when} EXECUTE FUNCTION test_stop()`)
+    try {
+      await expect(seedDemo(app, t.app, t.keyring, { by: admin, via: 'button' })).rejects.toThrow(/demo step POST/)
+    } finally {
+      await t.owner.query(`DROP TRIGGER test_stop ON ${table}; DROP FUNCTION test_stop()`)
+    }
+    const run = (await runs()).at(-1)!
+    // it stopped where this case says, not earlier: at the controller's sending, or sending the certificates with the company paid
+    const [step, paid] = table === 'certificate' ? ['/documents/send refused', ['5250000']] : ['/api/controller/submit refused', []]
+    expect(run.failure).toContain(step)
+    expect((await t.owner.query<{ a: string }>('SELECT amount_minor::text AS a FROM disbursement WHERE deal_id IN (SELECT id FROM deal WHERE demo_run = $1)', [run.id])).rows.map((r) => r.a)).toEqual(paid)
+    expect(run.state).toBe('retired')
+    expect(await mark()).toBeNull()
+    const domain = `run-${run.id.slice(0, 8)}.demo.invalid`
+    const tokens = { investee: await mailedToken(t.owner, `snakeway@${domain}`, 'investee', 0), controller: await mailedToken(t.owner, `yemma@${domain}`, 'controller', 0) }
+    // the failure says which step, never a token
+    for (const token of Object.values(tokens)) expect(run.failure).not.toContain(token)
+    for (const [page, token] of Object.entries(tokens)) expect([page, (await post(`/api/${page}/view`, { token })).statusCode]).toEqual([page, 404])
+    const DEALS = '(SELECT id FROM deal WHERE demo_run = $1)'
+    expect(
+      (
+        await t.owner.query(
+          `SELECT 1 FROM investee_controller WHERE (link_token_hmac IS NOT NULL OR link_expires_at IS NOT NULL) AND investee_id IN (SELECT id FROM investee WHERE deal_id IN ${DEALS})
+           UNION ALL SELECT 1 FROM investee_link WHERE revoked_at IS NULL AND investee_id IN (SELECT id FROM investee WHERE deal_id IN ${DEALS})
+           UNION ALL SELECT 1 FROM user_account WHERE demo_run = $1 AND (disabled_at IS NULL OR password_hash IS NOT NULL OR mfa_secret IS NOT NULL)`,
+          [run.id],
+        )
+      ).rowCount,
+    ).toBe(0)
+    expect((await t.owner.query('SELECT 1 FROM demo_remove_files($1)', [run.id])).rowCount).toBe(0)
+    expect((await verifyAudit(t.owner, t.keyring)).ok).toBe(true)
+    const again = await seedDemo(app, t.app, t.keyring, { by: admin, via: 'button' })
+    expect(again.runId).not.toBe(run.id)
+    expect((await one<{ state: string }>('SELECT state FROM deal WHERE id = $1', [again.deals.closed])).state).toBe('closed')
+  }, 120_000)
+
+  it("TC-DEMO-05 with ordinary companies' and controllers' links waiting in the outbox, newer than its own, the seed opens only its own; a link that never comes is an error without the mail", async () => {
+    await clearRuns()
+    const other = 'x'.repeat(43)
+    for (const [to, page] of [
+      ['snakeway@company.example.test', 'investee'],
+      ['yemma@company.example.test', 'controller'],
+    ])
+      await t.owner.query("INSERT INTO sandbox_outbox (id, to_address, subject, body, created_at) VALUES (gen_random_uuid(), $1, 'Company check', $2, now() + interval '1 hour')", [
+        to,
+        `Please send the documents.\n\nhttp://localhost/${page}?token=${other}\n`,
+      ])
+    const s = await seedDemo(app, t.app, t.keyring, { by: admin, via: 'button' })
+    expect((await one<{ state: string }>('SELECT state FROM deal WHERE id = $1', [s.deals.closed])).state).toBe('closed')
+    const own = `snakeway@run-${s.runId.slice(0, 8)}.demo.invalid`
+    expect(await mailedToken(t.app, own, 'investee', 0)).not.toBe(other)
+    // the company has a mail, but not of that page
+    const e = await mailedToken(t.app, own, 'controller', 0).catch((x: Error) => x)
+    expect(String(e)).toBe('Error: demo step controller link: no mail with the link arrived')
   }, 120_000)
 
   const MICROS = (t: string) => `(extract(epoch FROM ${t}) * 1000000)::numeric(20, 0)::text`
@@ -513,10 +719,6 @@ describe('demo seed', () => {
     ).rows.map((r) => r.name)
     expect(came).toEqual(['Son Goku', 'Yamcha', 'Krillin', 'Tien'])
   }, 120_000)
-
-  it('TC-DEMO-03 a second add is refused while the first stands, with the reason', async () => {
-    await expect(seedDemo(app, t.app, t.keyring, { by: admin, via: 'button' })).rejects.toThrow(/demo deal/i)
-  })
 
   it.each([
     { perLink: false, generic: true, why: 'do not allow a link with terms of its own' },

@@ -6,7 +6,7 @@
 // Takes dist-demo/ exactly as the build listed it, adds snapshot-info.json (version, commit, built_at) and MANIFEST.sha256,
 // and writes .demo-pack/bulma-demo-v<version>.tar.gz (no outer directory). The archive itself is then unpacked into a temporary
 // directory and scanned (scripts/demo-export/pack.ts): only plain files of the kinds the pack holds, every file against the
-// manifest, no secret, no other host, no company outside the scenario, nothing on the private name list. Only when all of
+// manifest, no secret, no other host, no company or bank details outside the scenario, nothing on the private name list. Only when all of
 // that passes are the archive and its .sha256 put in place; otherwise nothing changes in .demo-pack/. The worktree must be clean and the export and the
 // build must both have run on its HEAD with no changes (scripts/demo-export/source.ts). The commit named defaults to HEAD;
 // a release passes the public repository's commit, which the site checks against its pin.
@@ -18,10 +18,8 @@ import { createHash } from 'node:crypto'
 import { loadNames } from './check-identity.mjs'
 import { holdLock } from './demo-export/lock.ts'
 import { BUILD_SOURCE, commitProblem, EXPORT_SOURCE, inventoryProblem, packPath, sourceProblem } from './demo-export/source.ts'
-import { manifestProblems, manifestText, pdfStrings, scanText, type ScanRules } from './demo-export/pack.ts'
+import { manifestProblems, manifestText, pdfStrings, scanText, scenarioAllows, type ScanRules } from './demo-export/pack.ts'
 import { readTar, tarProblems, writeTar } from './demo-export/tar.ts'
-import { demoScenario } from '../src/demo/scenario.ts'
-import { sandboxPaymentInstruction } from '../src/lib/instance.ts'
 
 const FROM = 'dist-demo'
 const OUT = '.demo-pack'
@@ -53,8 +51,7 @@ async function main() {
   if (!names && !withoutNames)
     throw new Error('the private name list is missing (private/identity-names.txt): a release pack is built in the development repository only (--without-names makes a test archive)')
   const { version } = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string }
-  const companies = new Set([demoScenario.investee.company, ...demoScenario.otherDeals.map((d) => d.company), sandboxPaymentInstruction('GBP').holder])
-  const rules = { names: names ?? /(?!)/, companies }
+  const rules = { names: names ?? /(?!)/, ...scenarioAllows() }
   const { tar, files } = await packDir({
     from: FROM,
     out: OUT,

@@ -6819,6 +6819,8 @@ describe('D5 entering closing: decisions, allocated T, exclusions (R-CLS-01, R-C
     const ok = await acceptIt(a.deal, third)
     expect(ok.statusCode, ok.body).toBe(200)
     expect(await stateOf(a.deal)).toBe('settled')
+    // R-CLS-06 once settled: the sheet still says what was approved, not what went out, and offers nothing to do
+    expect(await sheetView(a.deal)).toMatchObject({ state: 'settled', sheet: { status: 'approved', amount_minor: await wireOf(a.deal) }, approve_refusal: null })
     const rows = (await payoutRows(a.deal)).payouts as Array<{ exception: string; resolved_by: string; accepted_snapshot_id: string }>
     const snap = (await t.owner.query<{ id: string }>('SELECT id FROM closing_snapshot WHERE deal_id = $1 AND invalidated_at IS NULL', [a.deal])).rows[0]!.id
     expect(rows.map((p) => [p.exception, p.resolved_by, p.accepted_snapshot_id])).toEqual([
@@ -6896,7 +6898,18 @@ describe('D5 entering closing: decisions, allocated T, exclusions (R-CLS-01, R-C
     // a sheet only prepared is not enough
     const p2 = await prepareSheet(b.deal, seenOn(await sheetView(b.deal)))
     expect(p2.statusCode, p2.body).toBe(200)
-    expect((await payout(b.deal, await wireOf(b.deal))).json().exception).toEqual(['There is no approved release sheet.'])
+    // R-OPS-02: it waits on the to-do list only while it can be approved: not once a payout is to sort out, nor once settled
+    const waiting = async () => (await workKeys()).some((i) => i.key === `release_sheet:${p2.json().id}`)
+    expect(await waiting()).toBe(true)
+    const early = (await payout(b.deal, await wireOf(b.deal))).json()
+    expect(early.exception).toEqual(['There is no approved release sheet.'])
+    expect((await approveSheet(p2.json().id)).json().error).toMatch(/payout is being sorted out/)
+    expect(await waiting()).toBe(false)
+    expect((await workKeys()).some((i) => i.key === `payout_exception:${early.id}`)).toBe(true)
+    expect((await acceptIt(b.deal)).json()).toMatchObject({ state: 'settled' })
+    expect((await sheetView(b.deal)).sheet).toMatchObject({ status: 'prepared' })
+    expect((await approveSheet(p2.json().id)).json().error).toMatch(/approved while the deal is closing/)
+    expect(await waiting()).toBe(false)
   })
 
   it('TC-CLS-09 a lapse during the payout exception leaves the paid sheet alone: nobody is told not to pay a company already paid; the money coming back voids it then', async () => {

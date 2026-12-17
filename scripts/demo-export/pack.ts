@@ -8,6 +8,8 @@
 
 import { createHash } from 'node:crypto'
 import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFObject, PDFRawStream, PDFRef, PDFString } from 'pdf-lib'
+import { DEMO_PAYER_ACCOUNT, demoScenario } from '../../src/demo/scenario.ts'
+import { sandboxPaymentInstruction } from '../../src/lib/instance.ts'
 import { pdfText } from '../../src/server/pdfText.ts'
 import { percentDecoded } from './record.ts'
 
@@ -47,17 +49,38 @@ const SUFFIX = /\b((?:[A-Z][\w&'’-]*\s+){1,4})(Ltd|LTD|Limited|LIMITED|plc|Plc
 /** Names with a company suffix, as written. */
 export const companiesIn = (text: string) => [...new Set([...text.matchAll(SUFFIX)].map((m) => `${m[1]!.trim().replace(/\s+/g, ' ')} ${m[2]}`))]
 
+const SORT_CODE = /(?<![\w-])\d{2}-\d{2}-\d{2}(?![\w-])/g
+const ACCOUNT_FIELD = /"(?:sort_code|account_number|payer_account|iban)"\s*:\s*"([^"]*)"/g
+const ACCOUNT_WORDS = /\baccount number:?\s+(\d{6,})/gi
+const IBAN = /\b[A-Z]{2}\d{2} ?[A-Z]{4}(?: ?\d{4}){2,5}(?: ?\d{1,3})?\b/g
+
+/** Bank details, as written: sort codes, IBANs, and what an account field or the words "Account number" give. */
+export const accountsIn = (text: string) =>
+  [...new Set([...[SORT_CODE, IBAN].flatMap((re) => [...text.matchAll(re)].map((m) => m[0])), ...[ACCOUNT_FIELD, ACCOUNT_WORDS].flatMap((re) => [...text.matchAll(re)].map((m) => m[1]!))])].filter(Boolean)
+
+/** The companies and the bank details the pack may show, all fictional: the scenario's and the sandbox's fixed payee. */
+export function scenarioAllows(): Pick<ScanRules, 'companies' | 'accounts'> {
+  const payee = sandboxPaymentInstruction('GBP')
+  const s = demoScenario
+  return {
+    companies: new Set([...[s.investee, ...s.otherDeals, s.closedDeal].map((d) => d.company), payee.holder]),
+    accounts: new Set([...Object.values(s.closedDeal.bank), payee.sort_code, payee.account_number, DEMO_PAYER_ACCOUNT]),
+  }
+}
+
 export interface ScanRules {
   /** The private name list (the reference platform, the owner's private context): check-identity.mjs. */
   names: RegExp
   /** Every company name the pack may show: the scenario's and the sandbox's fixed payee. */
   companies: ReadonlySet<string>
+  /** Every sort code, account number and IBAN the pack may show: the scenario's fictional ones. */
+  accounts: ReadonlySet<string>
 }
 
 /**
  * What one file of the archive must not hold (plan §5.7): a secret's shape (a link token, a session or CSRF value, a
  * password, key material) unless it is the export's `demo-…` stand-in; a host that is not fictional (library hosts only in
- * assets/*.js); a company name outside the scenario; anything on the private name list. HTML pages must be fit for the
+ * assets/*.js); a company name or bank details outside the scenario; anything on the private name list. HTML pages must be fit for the
  * site's CSP and not for search engines.
  */
 export function scanText(path: string, text: string, rules: ScanRules): string[] {
@@ -78,6 +101,7 @@ export function scanText(path: string, text: string, rules: ScanRules): string[]
   for (const t of new Set([text, percentDecoded(text)])) {
     for (const h of hostsIn(t, library)) if (!fictionalHost(h) && !(library && h in LIBRARY_HOSTS)) say(`names the host ${h}`)
     for (const c of companiesIn(t)) if (!rules.companies.has(c)) say(`names the company ${c}, which is not in the scenario`)
+    for (const a of accountsIn(t)) if (!rules.accounts.has(a)) say('bank details that are not in the scenario')
     if (rules.names.test(t)) say('names something that must not be published (private name list)')
     for (const m of t.matchAll(LOCAL_PATH)) say(`a path on someone's machine (${m[0].slice(0, 12)}…)`)
   }

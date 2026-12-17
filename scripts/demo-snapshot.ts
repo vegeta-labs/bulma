@@ -30,6 +30,8 @@ import { ALLOWED_FIELDS } from './demo-export/fields.ts'
 import {
   filePath,
   getKey,
+  mailedTokens,
+  notTaken,
   postKey,
   replaceSecrets,
   scenarioProblems,
@@ -43,6 +45,8 @@ import {
 
 /** The fixed clock of the pack: what "today" is on every screen. A Monday, 10:00 in London (GMT = UTC in November). */
 export const DEMO_CLOCK = '2026-11-02T10:00:00.000Z'
+/** The earlier deal's own days (plan §8.4): raised from a Monday in September, closed on a Monday in October, 10:00 UTC. */
+const PAST = { start: '2026-09-14T10:00:00.000Z', closing: '2026-10-19T10:00:00.000Z' } as const
 const DAY = 86_400_000
 const HOUR = 3_600_000
 const OUT = '.demo-export'
@@ -87,8 +91,10 @@ async function main() {
   try {
     const ownerUrl = `postgres://postgres:${pgPassword}@127.0.0.1:${DB_PORT}/postgres`
     await ready(ownerUrl)
-    // a day before the first investor's step, all the set-up happens; then each investor on their own day
-    clock.set(at - (Math.max(...demoScenario.investors.map((x) => x.daysAtStep)) + 1) * DAY)
+    // the accounts and the earlier deal first, in September; its closing in October; the other three deals a day before the
+    // first investor's step on the live one; then each investor on their own day. The clock only moves forward (plan §8.4)
+    const otherDeals = at - (Math.max(...demoScenario.investors.map((x) => x.daysAtStep)) + 1) * DAY
+    clock.set(Date.parse(PAST.start))
     const passwords = Object.fromEntries(ROLES.map((r) => [r, randomBytes(12).toString('hex')])) as RolePasswords
     await migrate(ownerUrl, passwords)
     const db = pool(`postgres://bulma_app:${passwords.bulma_app}@127.0.0.1:${DB_PORT}/postgres`)
@@ -121,8 +127,12 @@ async function main() {
       // an hour before the day boundary, so every step of the walk lies inside its day: the days shown are the same at the
       // fixed clock and whenever the screens are read after it (Codex P r1 #6)
       beforeInvestor: async (x) => clock.set(at - x.daysAtStep * DAY - HOUR),
+      beforeMoment: async (m) => clock.set(m === 'closing' ? Date.parse(PAST.closing) : otherDeals),
     })
     clock.set(at)
+    // the company's contact and its controller have no account: their links' tokens were only ever mailed
+    const mailed = (await db.query<{ body: string }>('SELECT body FROM sandbox_outbox')).rows.map((m) => m.body)
+    const linkTokens = mailedTokens(mailed)
     // what the export made up and never shows (plan §5.7): no answer or file may hold any of these, in any usual spelling
     const neverShown = [
       pgPassword,
@@ -131,7 +141,9 @@ async function main() {
       ...Object.values(passwords),
       ...demoSignIns(seeded.accounts).map((x) => x.password),
       seeded.accounts.reviewer.password,
-      ...[reviewer.secret, seeded.accounts.reviewer.mfaSecret, ...keys].flatMap((b) => [b.toString('hex'), b.toString('base64'), base32(b)]),
+      seeded.accounts.secondReviewer.password,
+      ...linkTokens,
+      ...[reviewer.secret, seeded.accounts.reviewer.mfaSecret, seeded.accounts.secondReviewer.mfaSecret, ...keys].flatMap((b) => [b.toString('hex'), b.toString('base64'), base32(b)]),
     ]
     await app.listen({ host: '127.0.0.1', port: PORT })
 
@@ -141,7 +153,7 @@ async function main() {
       lead: await signIn(seeded.accounts.lead.email, seeded.accounts.lead.password),
       reviewer: await signIn(reviewer.email, reviewer.password, reviewer.secret),
     }
-    const { live, draft, inReview } = seeded.deals
+    const { live, draft, inReview, closed } = seeded.deals
     const syndicate = ((await getJson(sessions.lead, '/api/syndicates')) as { managed: Array<{ id: string; name: string }> }).managed.find(
       (s) => s.name === demoScenario.syndicate.name,
     )!.id
@@ -169,6 +181,10 @@ async function main() {
       { n: '8', view: 'investor', path: `/invest/${live}?step=pay`, what: 'the payment step', click: ['Payment details'] },
       { n: '9', view: 'lead', path: `/deals/${live}`, what: 'Senzu Labs investors: totals' },
       { n: '10', view: 'lead', path: `/deals/${live}`, what: 'Senzu Labs investors: rows and days' },
+      // the closed deal from each side (plan §8.2)
+      { n: '11', view: 'lead', path: `/deals/${closed}`, what: 'Snake Way Logistics closed: final amounts' },
+      { n: '12', view: 'reviewer', path: `/review/${closed}`, what: 'Snake Way Logistics closed: release sheet, payout' },
+      { n: '13', view: 'investor', path: `/invest/${closed}`, what: 'Snake Way Logistics closed as Goku sees it' },
       { n: 'home-lead', view: 'lead', path: '/', what: 'lead home' },
       { n: 'deals-lead', view: 'lead', path: '/deals', what: 'lead deals' },
       { n: 'syndicates-lead', view: 'lead', path: '/syndicates', what: 'lead syndicates' },
@@ -233,7 +249,7 @@ async function main() {
     const blobs = await rebuildInstructions(clean, first.blobs)
     // kept under another name until it passes, to look at
     writeFileSync(`${OUT}/snapshot.rejected.json`, `${JSON.stringify(clean, null, 1)}\n`)
-    const wrong = scenarioProblems(clean, { live })
+    const wrong = scenarioProblems(clean, { live, closed, closedOn: PAST.closing.slice(0, 10) })
     if (wrong.length) throw new Error(`the export does not match the scenario:\n${wrong.join('\n')}`)
     const unknown = unknownFields(
       [...Object.values(clean.get), ...Object.values(clean.post)].map((a) => a.body),
@@ -411,7 +427,7 @@ async function crawl(browser: Browser, sessions: Record<View, Session>, pages: S
       for (const h of await page.$$eval('a[href^="/api/"], iframe[src^="/api/"], embed[src^="/api/"], object[data^="/api/"]', (els) =>
         els.map((e) => e.getAttribute('href') ?? e.getAttribute('src') ?? e.getAttribute('data') ?? ''),
       ))
-        hrefs.add(h)
+        if (!notTaken(h)) hrefs.add(h)
       if (process.env.DEMO_EXPORT_DEBUG) console.log(view, p.n, (await page.locator('main').innerText()).slice(0, 300).replace(/\s+/g, ' '))
     }
     closing = true

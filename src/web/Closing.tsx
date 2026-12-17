@@ -8,7 +8,7 @@ import { api } from './api.ts'
 import { useData } from './DealShared.tsx'
 import { LeadFinalAmounts, ReviewHandoff } from './Handoff.tsx'
 import { Problem, useRun } from './Investor.tsx'
-import { ReleaseSheet, type SheetDone } from './Release.tsx'
+import { ApprovedSheet, ReleaseSheet, type SheetDone } from './Release.tsx'
 
 const words = (o: Record<string, string>): Record<string, string> => Object.assign(Object.create(null) as Record<string, string>, o)
 const amount = (m: string, c: string) => money(BigInt(m), c)
@@ -526,11 +526,12 @@ export function ReviewClosing({ dealId, state, currency, onChange }: { dealId: s
       )}
       <Problem error={error} />
       {state === 'closing' && <ReviewHandoff dealId={dealId} onChange={() => void tasks.reload()} />}
-      {(state === 'closing' || state === 'settled') && (!!t || !!tasks.error) && (
+      {state === 'closing' && (!!t || !!tasks.error) && (
         // the sheet reads again when the stage or the account moves (a sheet is drawn up only at the payout stage, on a checked account).
         // Not before the task list has answered or failed: its first answer changes the key, and would build the sheet again under an approval
         <ReleaseSheet key={sheetKey} dealId={dealId} done={sheetDone} onDone={setSheetDone} onChange={() => void tasks.reload()} />
       )}
+      {(state === 'settled' || state === 'closed') && <ApprovedSheet dealId={dealId} />}
       {t?.tasks && (
         <>
           <h3>Closing tasks</h3>

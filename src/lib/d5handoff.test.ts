@@ -22,7 +22,7 @@ import {
 } from './handoff.ts'
 import { applyMoney, figures, refundCap, type Ledger } from './money.ts'
 import { scaleBack } from './money.ts'
-import { realGoten } from '../testing/gotenEngine.ts'
+import { realGoten } from '../demo/gotenEngine.ts'
 
 const VECTORS = readFileSync(new URL('../../fixtures/goten/allocation-handoff-v1.vectors.json', import.meta.url), 'utf8')
 /** SHA-256 of the vectors file on Goten main `3c03a6e` (PR #108, 2026-11-25). A new version needs a new file and hash. */

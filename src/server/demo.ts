@@ -24,6 +24,12 @@ export interface DemoRun {
 
 type Q = Pick<Tx, 'query'>
 
+/**
+ * The reviewers each run in hand was given, by id, kept by the process that made them: the one that ends the run. Not found by
+ * their role at the end, which an admin may have taken away meanwhile. A run ended by another process is retired whole.
+ */
+const runReviewers = new Map<string, readonly string[]>()
+
 const lockRow = async (c: Q) =>
   (await c.query<{ mode: string; demo_adding: string | null }>('SELECT mode, demo_adding FROM instance_profile WHERE id = 1 FOR UPDATE')).rows[0]!
 
@@ -49,6 +55,12 @@ async function retireRun(c: Tx, k: Keyring, runId: string, failure: string | nul
   await c.query('UPDATE member_invite SET revoked_at = now() WHERE revoked_at IS NULL AND syndicate_id IN (SELECT id FROM syndicate WHERE demo_run = $1)', [runId])
   await c.query(
     'UPDATE entity_party SET verify_token_hmac = NULL WHERE verify_token_hmac IS NOT NULL AND entity_id IN (SELECT e.id FROM legal_entity e JOIN user_account u ON u.id = e.owner_user WHERE u.demo_run = $1)',
+    [runId],
+  )
+  // the people who control a company: their link is not theirs any more either (R-DEMO-06)
+  await c.query(
+    `UPDATE investee_controller SET link_token_hmac = NULL, link_expires_at = NULL
+      WHERE link_token_hmac IS NOT NULL AND investee_id IN (SELECT id FROM investee WHERE deal_id IN ${deals})`,
     [runId],
   )
   const ids = (await c.query<{ id: string }>('SELECT id FROM user_account WHERE demo_run = $1 ORDER BY created_at, id', [runId])).rows
@@ -136,16 +148,14 @@ export async function endDemoRun(db: Db, k: Keyring, run: DemoRun, outcome: { ok
       if (row.demo_adding !== run.id) throw new Refused('This demo run is no longer being added.')
       if (outcome.ok) await c.query("UPDATE demo_run SET state = 'added', finished_at = clock_timestamp() WHERE id = $1", [run.id])
       else keys = await retireRun(c, k, run.id, outcome.failure.slice(0, 500))
-      // the reviewer was made for this run alone (R-DEMO-08); after a failure retireRun has already retired it
-      if (outcome.ok) {
-        const reviewer = (await c.query<{ reviewer: string | null }>('SELECT reviewer FROM demo_run WHERE id = $1', [run.id])).rows[0]!.reviewer
-        if (reviewer) await retireDemoAccount(c, k, reviewer)
-      }
+      // the reviewers were made for this run alone (R-DEMO-08); after a failure retireRun has already retired them
+      if (outcome.ok) for (const id of runReviewers.get(run.id) ?? []) await retireDemoAccount(c, k, id)
       await c.query('UPDATE instance_profile SET demo_adding = NULL WHERE id = 1')
       await appendAudit(c, k, { actor: 'system', action: outcome.ok ? 'demo.added' : 'demo.failed', entity: run.id })
       return keys
     })
   } finally {
+    runReviewers.delete(run.id)
     await unlock(run.hold)
   }
 }
@@ -220,11 +230,15 @@ export interface DemoAccount {
   readonly password: string
 }
 
+/** The two-step secret lives only in this process for the run; the account is retired when the run ends. */
+export type DemoReviewer = DemoAccount & { readonly mfaSecret: Buffer }
+
 export interface DemoAccounts {
   readonly lead: DemoAccount
   readonly investors: readonly DemoAccount[]
-  /** The two-step secret lives only in this process for the run; the account is retired when the run ends. */
-  readonly reviewer: DemoAccount & { readonly mfaSecret: Buffer }
+  readonly reviewer: DemoReviewer
+  /** Approves what the first one prepared (R-CLS-06). */
+  readonly secondReviewer: DemoReviewer
 }
 
 /** R-DEMO-05: the demo run an account belongs to, or null for an ordinary account. */
@@ -238,11 +252,11 @@ const demoPassword = () => randomBytes(15).toString('base64url')
 
 /**
  * R-DEMO-08: the run's accounts, in one step. The lead and the investors are not staff: no role, no two-step sign-in. The
- * reviewer gets the reviewer role and a two-step secret made for this run. Every account carries the run, starts with a
+ * two reviewers get the reviewer role and a two-step secret made for this run. Every account carries the run, starts with a
  * proven address (made by the operator, R-ACC-01) and a password the admin is shown once, so no change is asked at sign-in.
  */
 export async function addDemoAccounts(db: Db, k: Keyring, runId: string, by: string | null): Promise<DemoAccounts> {
-  return tx(db, async (c) => {
+  const made = await tx(db, async (c) => {
     await demoStepAllowed(c, runId)
     const make = async (person: { name: string; mailbox: string }): Promise<DemoAccount> => {
       const password = demoPassword()
@@ -250,21 +264,28 @@ export async function addDemoAccounts(db: Db, k: Keyring, runId: string, by: str
       const id = await createUser(c, k, { email, name: person.name, password, by, demoRun: runId })
       return { id, name: person.name, email, password }
     }
+    const makeReviewer = async (person: { name: string; mailbox: string }): Promise<DemoReviewer> => {
+      const a = await make(person)
+      const mfaSecret = randomBytes(20)
+      const e = k.encrypt(mfaSecret)
+      await c.query('UPDATE user_account SET mfa_secret = $2, mfa_key_id = $3, mfa_wrapped_key = $4, mfa_enabled_at = now() WHERE id = $1', [
+        a.id,
+        e.ciphertext,
+        e.keyId,
+        e.wrappedDek,
+      ])
+      await grantRole(c, k, a.id, 'reviewer', by)
+      return { ...a, mfaSecret }
+    }
     const lead = await make(demoScenario.lead)
     const investors: DemoAccount[] = []
     for (const p of demoScenario.investors) investors.push(await make(p))
-    const reviewer = await make(demoScenario.reviewer)
-    const mfaSecret = randomBytes(20)
-    const e = k.encrypt(mfaSecret)
-    await c.query('UPDATE user_account SET mfa_secret = $2, mfa_key_id = $3, mfa_wrapped_key = $4, mfa_enabled_at = now() WHERE id = $1', [
-      reviewer.id,
-      e.ciphertext,
-      e.keyId,
-      e.wrappedDek,
-    ])
-    await grantRole(c, k, reviewer.id, 'reviewer', by)
+    const reviewer = await makeReviewer(demoScenario.reviewer)
+    const secondReviewer = await makeReviewer(demoScenario.secondReviewer)
     await c.query('UPDATE demo_run SET reviewer = $2 WHERE id = $1', [runId, reviewer.id])
-    await appendAudit(c, k, { actor: by ?? 'system', action: 'demo.accounts_added', entity: runId, detail: { accounts: 2 + investors.length } })
-    return { lead, investors, reviewer: { ...reviewer, mfaSecret } }
+    await appendAudit(c, k, { actor: by ?? 'system', action: 'demo.accounts_added', entity: runId, detail: { accounts: 3 + investors.length } })
+    return { lead, investors, reviewer, secondReviewer }
   })
+  runReviewers.set(runId, [made.reviewer.id, made.secondReviewer.id])
+  return made
 }

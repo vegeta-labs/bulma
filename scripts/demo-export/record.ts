@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto'
 
 import { demoScenario } from '../../src/demo/scenario.ts'
-import { getKey, postKey, type Snapshot } from '../../src/demo/snapshot.ts'
+import { canonical, getKey, postKey, type Snapshot } from '../../src/demo/snapshot.ts'
 
 export { canonical, getKey, postKey, type Answer, type Snapshot, type View } from '../../src/demo/snapshot.ts'
 
@@ -41,6 +41,21 @@ export function tokensIn(value: unknown): string[] {
   walk(value)
   return [...found]
 }
+
+/**
+ * The link tokens in the mails the sandbox kept, the closed deal's company's and controller's among them (plan §8.7): neither
+ * has an account, so nothing else the export holds names their links. Stops if either is missing, rather than not look for it.
+ */
+export function mailedTokens(bodies: readonly string[]): string[] {
+  for (const page of ['investee', 'controller']) if (!bodies.some((b) => new RegExp(`/${page}\\?token=[^\\s&]`).test(b))) throw new Error(`no mail holds a /${page} link`)
+  return tokensIn(bodies)
+}
+
+/**
+ * A link the export leaves out (plan §8.7): one download of all an investment's files is a ZIP, which the archive's scan cannot
+ * read. The pack's link leads to "not in the demo"; each file has its own link beside it.
+ */
+export const notTaken = (href: string) => /^\/api\/my\/participations\/[^/?]+\/documents\/all$/.test(href)
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
@@ -100,9 +115,9 @@ export function secretsIn(text: string, secrets: Iterable<string>): string[] {
 
 /**
  * Where the recorded screens differ from the shared scenario (plan §3): the lead's totals, the four rows (status, days at the
- * step, amounts), Goku's amount to pay, the £10,000 quote and the payment check. The export stops on any.
+ * step, amounts), Goku's amount to pay, the £10,000 quote and the payment check; then the closed deal. The export stops on any.
  */
-export function scenarioProblems(snap: Snapshot, ids: { live: string }): string[] {
+export function scenarioProblems(snap: Snapshot, ids: { live: string; closed: string; closedOn: string }): string[] {
   const wrong: string[] = []
   const want = (what: string, got: unknown, expected: unknown) => got === expected || wrong.push(`${what}: ${String(got)}, expected ${String(expected)}`)
   const panel = snap.get[getKey('lead', `/api/deals/${ids.live}/panel`)]?.body as
@@ -128,5 +143,85 @@ export function scenarioProblems(snap: Snapshot, ids: { live: string }): string[
   const check = Object.entries(snap.get).find(([key]) => key.startsWith('investor GET /api/instructions/verify?token=demo-'))?.[1].body as
     { valid?: boolean } | undefined
   want('payment details check', check?.valid, true)
+  return [...wrong, ...closedDealProblems(snap, ids)]
+}
+
+/**
+ * The closed deal as the three pages show it (plan §8.2, §8.7), against the figures worked by hand in the scenario: each
+ * person's amounts and shares, five stages done, the release sheet two people signed off with the fictional account, one
+ * payout in order on the closing day, and Goku's own record with the three files to download.
+ */
+function closedDealProblems(snap: Snapshot, { closed, closedOn }: { closed: string; closedOn: string }): string[] {
+  const wrong: string[] = []
+  const want = (what: string, got: unknown, expected: unknown) =>
+    got === expected || wrong.push(`closed deal, ${what}: ${String(got)}, expected ${String(expected)}`)
+  const body = <T>(view: 'investor' | 'lead' | 'reviewer', url: string) => snap.get[getKey(view, url)]?.body as T | undefined
+  const d = demoScenario.closedDeal
+  const bank = canonical(d.bank)
+  const people = d.investors.map((h) => ({ ...h, name: demoScenario.investors.find((x) => x.mailbox === h.mailbox)!.name }))
+  const names = people.map((p) => p.name).join(', ')
+  const sum = (f: (p: (typeof people)[number]) => bigint) => String(people.reduce((n, p) => n + f(p), 0n))
+
+  const final = body<{ wire_minor?: string; lines?: Array<{ name: string; invested_minor: string; micro_shares: string }> }>(
+    'lead',
+    `/api/deals/${closed}/final-amounts`,
+  )
+  want('final amounts', final?.lines?.map((l) => l.name).join(', '), names)
+  want('amount for the company', final?.wire_minor, String(d.wireMinor))
+  const after = body<{
+    state?: string
+    people?: Array<{ investor: string; received_minor: string; final_fees_minor: string; invested_minor: string }>
+    totals?: { received_minor: string; final_fees_minor: string; invested_minor: string }
+  }>('lead', `/api/deals/${closed}/after-close`)
+  want('state', after?.state, 'closed')
+  want('people', after?.people?.map((p) => p.investor).join(', '), names)
+  for (const p of people) {
+    const l = final?.lines?.find((x) => x.name === p.name)
+    want(`${p.name} invested`, l?.invested_minor, String(p.commitmentMinor))
+    want(`${p.name} shares`, l?.micro_shares, String(p.shares * 1_000_000n))
+    const a = after?.people?.find((x) => x.investor === p.name)
+    want(`${p.name} received`, a?.received_minor, String(p.receivedMinor))
+    want(`${p.name} invested, after closing`, a?.invested_minor, String(p.commitmentMinor))
+    want(`${p.name} lead fee`, a?.final_fees_minor, String(p.receivedMinor - p.commitmentMinor))
+  }
+  want('total received', after?.totals?.received_minor, sum((p) => p.receivedMinor))
+  want('total lead fees', after?.totals?.final_fees_minor, sum((p) => p.receivedMinor - p.commitmentMinor))
+  want('total invested', after?.totals?.invested_minor, sum((p) => p.commitmentMinor))
+
+  for (const [view, url] of [
+    ['lead', `/api/deals/${closed}/closing-tasks`],
+    ['reviewer', `/api/review/deals/${closed}/closing-tasks`],
+  ] as const) {
+    const t = body<{ tasks?: Array<{ stage: string; status: string }>; bank_account?: { current?: { account_fields?: object } } }>(view, url)
+    want(
+      `stages (${view})`,
+      t?.tasks?.map((x) => `${x.stage} ${x.status}`).join(', '),
+      'amounts done, company_papers done, signing done, payout done, documents done',
+    )
+    want(`company account (${view})`, canonical(t?.bank_account?.current?.account_fields ?? null), bank)
+  }
+  const sheet = body<{ sheet?: { status: string; amount_minor: string; account_fields: object; prepared_by: string; approved_by: string } }>(
+    'reviewer',
+    `/api/review/deals/${closed}/release-sheet`,
+  )?.sheet
+  want('release sheet', sheet?.status, 'approved')
+  want('release sheet amount', sheet?.amount_minor, String(d.wireMinor))
+  want('release sheet account', canonical(sheet?.account_fields ?? null), bank)
+  want('release sheet signed off by two people', Boolean(sheet?.approved_by && sheet.prepared_by !== sheet.approved_by), true)
+  const paid = body<{ payouts?: Array<{ amount_minor: string; paid_on: string; exception: string }> }>('reviewer', `/api/review/deals/${closed}/payouts`)?.payouts
+  want('payouts', paid?.map((p) => `${p.amount_minor} on ${p.paid_on}, exception ${p.exception}`).join('; '), `${String(d.wireMinor)} on ${closedOn}, exception none`)
+
+  const goku = people[0]!
+  const mine = body<{ investment_records?: Array<{ participation: string; invested_minor: string; micro_shares: string; share_price_micros: string }> }>(
+    'investor',
+    `/api/my/deals/${closed}`,
+  )?.investment_records
+  want('own records', mine?.length, 1)
+  want('own investment', mine?.[0]?.invested_minor, String(goku.commitmentMinor))
+  want('own shares', mine?.[0]?.micro_shares, String(goku.shares * 1_000_000n))
+  // pence to micros of a pound, by the share
+  want('own share price', mine?.[0]?.share_price_micros, String((goku.commitmentMinor * 10_000n) / goku.shares))
+  for (const f of ['certificate', 'signed', 'signed-agreement'])
+    want(`own file ${f}`, snap.get[getKey('investor', `/api/my/participations/${mine?.[0]?.participation ?? ''}/${f}`)]?.file?.type, 'application/pdf')
   return wrong
 }

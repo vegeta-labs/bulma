@@ -7,6 +7,7 @@ import { pdfStrings } from '../scripts/demo-export/pack.ts'
 import { demoScenario } from '../src/demo/scenario.ts'
 import { DEMO_NO_CHANGE, DEMO_NOT_RECORDED, PACK_HOME, parseAddress, VIEWS, type DemoPack, type View } from '../src/demo/snapshot.ts'
 import { money } from '../src/lib/dealSheet.ts'
+import { pdfText } from '../src/server/pdfText.ts'
 import { SITE_HEADERS } from './serve.ts'
 
 let pack: DemoPack
@@ -105,8 +106,8 @@ test("TC-DEMO-09 / TC-DEMO-01 every page of every view opens under the site's he
   const views = page.getByRole('navigation', { name: 'Demo view' }).getByRole('link')
   await expect(views).toHaveText(VIEWS.map((v) => `${ROLE[v]} (${pack.views[v].name})`))
 
-  // the site's list (plan §5.5) is all there, and every view has pages
-  for (const n of ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']) page_(n)
+  // the site's list (plan §5.5, §8.2) is all there, and every view has pages
+  for (const n of ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13']) page_(n)
   for (const v of VIEWS) expect(pack.pages.filter((p) => p.view === v).length, v).toBeGreaterThan(2)
   for (const p of pack.pages) {
     await test.step(`${p.n}: ${p.view} ${p.what}`, async () => {
@@ -261,6 +262,101 @@ for (const visitor of VISITORS) {
     })
   })
 }
+
+test("TC-DEMO-09 / TC-DEMO-11 the closed deal from its three links: the lead's figures, the reviewer's release sheet and payout, Goku's shares and files one by one; the same after reading again", async ({
+  page,
+  context,
+}) => {
+  const seen = watch(page)
+  const STAGES = ['amounts', 'company_papers', 'signing', 'payout', 'documents']
+  // worked by hand (plan §8.1), not taken from the scenario
+  const PEOPLE = [
+    { name: 'Son Goku', invested: '£15,000.00', fee: '£300.00', received: '£15,300.00', shares: '10,000' },
+    { name: 'Yamcha', invested: '£30,000.00', fee: '£600.00', received: '£30,600.00', shares: '20,000' },
+    { name: 'Tien', invested: '£7,500.00', fee: '£150.00', received: '£7,650.00', shares: '5,000' },
+  ]
+  const ACCOUNT = 'Sort code: 00-11-22, Account number: 00112233'
+  const fiveDone = async (card: ReturnType<Page['locator']>) => {
+    await expect(card.getByTestId('task')).toHaveCount(5)
+    expect(await card.getByTestId('task').evaluateAll((els) => els.map((e) => e.getAttribute('data-stage')))).toEqual(STAGES)
+    await expect(card.getByTestId('task-status')).toHaveText(STAGES.map(() => 'Done'))
+  }
+
+  const lead = async () => {
+    await open(page, 'lead', page_('11').path)
+    const after = page.getByTestId('lead-after-close')
+    await expect(after.getByRole('heading', { name: 'The deal is closed' })).toBeVisible()
+    await expect(after.getByTestId('after-close-row').locator('strong')).toHaveText(PEOPLE.map((p) => p.name))
+    await expect(after.getByTestId('row-received')).toHaveText(PEOPLE.map((p) => p.received))
+    await expect(after.getByTestId('row-fees')).toHaveText(PEOPLE.map((p) => p.fee))
+    await expect(after.getByTestId('row-invested')).toHaveText(PEOPLE.map((p) => p.invested))
+    await expect(after.getByTestId('total-received')).toHaveText('£53,550.00')
+    await expect(after.getByTestId('total-fees')).toHaveText('£1,050.00')
+    await expect(after.getByTestId('total-invested')).toHaveText('£52,500.00')
+    const closing = page.getByTestId('lead-closing')
+    await expect(closing.getByTestId('final-line')).toHaveText(PEOPLE.map((p) => new RegExp(`^${p.name}\\s*${p.invested.replace('.', '\\.')} · ${p.shares} shares$`)))
+    await fiveDone(closing)
+    return (await after.innerText()) + (await closing.innerText())
+  }
+  const reviewer = async () => {
+    await open(page, 'reviewer', page_('12').path)
+    await expect(page.getByTestId('review-state')).toHaveText('Closed')
+    const sheet = page.getByTestId('release-sheet')
+    await expect(sheet.getByTestId('sheet-status')).toHaveText('Approved')
+    await expect(sheet.getByTestId('sheet-payee')).toHaveText('Snake Way Logistics Ltd')
+    await expect(sheet.getByTestId('sheet-account')).toContainText(ACCOUNT)
+    await expect(sheet.getByTestId('sheet-amount')).toHaveText('£52,500.00')
+    await expect(sheet).toContainText('Prepared on 2026-10-19, approved on 2026-10-19')
+    await expect(sheet.getByRole('button')).toHaveCount(0)
+    const paid = page.getByTestId('payout')
+    await expect(paid).toHaveCount(1)
+    await expect(paid).toContainText('£52,500.00')
+    await expect(paid).toContainText('2026-10-19')
+    await expect(paid.getByTestId('payout-status')).toHaveText('In order')
+    await fiveDone(page.getByTestId('review-closing'))
+    const docs = page.getByTestId('review-after-close')
+    await expect(docs.getByTestId('certificate-status')).toHaveText(PEOPLE.map(() => 'Certificate sent on 2026-10-19'))
+    return (await page.getByTestId('review-closing').innerText()) + (await docs.innerText())
+  }
+  const goku = async () => {
+    await open(page, 'investor', page_('13').path)
+    const mine = page.getByTestId('investment-record')
+    await expect(mine).toHaveCount(1)
+    await expect(mine.locator('strong').first()).toHaveText('Snake Way Logistics Ltd')
+    await expect(mine.getByTestId('record-invested')).toHaveText('Your final investment: £15,000.00')
+    await expect(mine.getByTestId('record-shares')).toHaveText('10,000 shares')
+    await expect(mine).toContainText('Share price: £1.50')
+    return mine.innerText()
+  }
+  const first = [await lead(), await reviewer(), await goku()]
+
+  // each file on its own, saved as itself
+  const texts: Record<string, string> = {}
+  const { readFileSync } = await import('node:fs')
+  for (const name of ['Investment certificate', 'Signed deal sheet', "The company's signed agreement"]) {
+    const [d] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByTestId('my-investment-documents').getByRole('link', { name, exact: true }).click(),
+    ])
+    expect(d.suggestedFilename(), name).toMatch(/\.pdf$/)
+    texts[name] = (await pdfText(readFileSync((await d.path())!))).join('\n')
+  }
+  // the pack comes from a fresh database, so the certificate is always the shipped placeholder
+  expect(texts['Investment certificate']).toContain('PLACEHOLDER INVESTMENT CERTIFICATE')
+  for (const t of ['Son Goku', 'Snake Way Logistics Ltd', '£15,000.00', '10,000', '£1.50']) expect(texts['Investment certificate']).toContain(t)
+  expect(texts['Signed deal sheet']).toContain('Snake Way Logistics')
+  expect(texts["The company's signed agreement"]).toContain('SAMPLE — fictional')
+  // all of them at once is a ZIP, which the pack does not hold: its link says so, and leads back
+  await page.getByRole('link', { name: 'Download all your documents for this investment' }).click()
+  await expect(page.getByRole('status')).toHaveText(DEMO_NOT_RECORDED)
+  await page.getByRole('link', { name: 'Back to the demo' }).click()
+  await settled(page)
+
+  expect([await lead(), await reviewer(), await goku()]).toEqual(first)
+  await nothingStored(page, context)
+  expect(seen.problems).toEqual([])
+  expect(offPack(seen.requests)).toEqual([])
+})
 
 test('TC-DEMO-10 / TC-DEMO-01 every button on every page: nothing is sent, a change gets the demo sentence, nothing says it was saved', async ({ page }) => {
   const seen = watch(page)

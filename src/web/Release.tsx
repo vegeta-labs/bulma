@@ -47,18 +47,19 @@ type SheetData =
   | { state: string; sheet: Sheet; unpaired_manual_now: number; approve_refusal: string | null }
   | { state: string; sheet: null; draft: Draft | null; unpaired_manual_now: number; prepare_refusal: string | null }
 
-function SheetFacts({ s, confirmedAt, unpaired }: { s: SheetFields; confirmedAt: string; unpaired: number }) {
+/** `unpaired` null: after the payout, where only what was approved is shown. */
+function SheetFacts({ s, confirmedAt, unpaired }: { s: SheetFields; confirmedAt: string; unpaired: number | null }) {
   const account = Object.entries(s.account_fields)
     .map(([k, v]) => `${FIELD_WORDS[k] ?? k}: ${v}`)
     .join(', ')
   const rows: [string, string, string][] = [
     ['Deal', s.deal_name, 'sheet-deal'],
-    ['Pay', s.payee, 'sheet-payee'],
+    [unpaired === null ? 'Company' : 'Pay', s.payee, 'sheet-payee'],
     ['Account', `${account} (version ${s.bank_version}, as checked)`, 'sheet-account'],
     ['Amount', amount(s.amount_minor, s.currency), 'sheet-amount'],
     ['Final amounts', `Confirmed by the lead on ${day(confirmedAt)}`, 'sheet-confirmed'],
     ['Fingerprint', s.snapshot_hash, 'sheet-hash'],
-    ['Money recorded by hand, not matched to a bank line', String(unpaired), 'sheet-unpaired'],
+    ...(unpaired === null ? [] : [['Money recorded by hand, not matched to a bank line', String(unpaired), 'sheet-unpaired'] as [string, string, string]]),
   ]
   return (
     <dl className="details" data-testid="sheet-facts">
@@ -78,7 +79,7 @@ const DONE_WORDS: Record<SheetDone, string> = {
   approved: 'The release sheet is approved.',
 }
 
-/** On `/review/:id` while closing (and read only once settled): the system's release sheet, prepared by one person, approved by another. */
+/** On `/review/:id` while closing: the system's release sheet, prepared by one person, approved by another. */
 export function ReleaseSheet({
   dealId,
   done,
@@ -94,6 +95,8 @@ export function ReleaseSheet({
   const { data, error: loadError, reload } = useData<SheetData>(`/api/review/deals/${dealId}/release-sheet`)
   const { error, run } = useRun()
   if (!data) return loadError ? <Problem error={loadError} /> : null
+  // this answer can be newer than the page around it: paid meanwhile, the sheet no longer says that the company can be paid
+  if (data.state !== 'closing') return <ApprovedFacts s={data.sheet} />
   const act = (call: () => Promise<unknown>, what: SheetDone) =>
     void run(async () => {
       onDone(null)
@@ -174,6 +177,34 @@ export function ReleaseSheet({
         </p>
       )}
       <Problem error={error} />
+    </div>
+  )
+}
+
+/**
+ * On `/review/:id` once the company is paid, read only: what was approved, and nothing about whether or how much was paid, which
+ * the payout record on the same page says (a payout may differ from the sheet and be accepted). No approved sheet, no block.
+ */
+export function ApprovedSheet({ dealId }: { dealId: string }) {
+  const { data, error } = useData<SheetData>(`/api/review/deals/${dealId}/release-sheet`)
+  if (!data) return error ? <Problem error={error} /> : null
+  return <ApprovedFacts s={data.sheet} />
+}
+
+function ApprovedFacts({ s }: { s: Sheet | null }) {
+  if (s?.status !== 'approved') return null
+  return (
+    <div data-testid="release-sheet">
+      <h3>Release sheet</h3>
+      <p>
+        <span className="pill" data-testid="sheet-status">
+          Approved
+        </span>{' '}
+        <span className="hint">
+          Prepared on {day(s.prepared_at)}, approved on {day(s.approved_at!)}
+        </span>
+      </p>
+      <SheetFacts s={s} confirmedAt={s.final_amounts_confirmed_at} unpaired={null} />
     </div>
   )
 }

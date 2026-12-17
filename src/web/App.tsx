@@ -199,7 +199,7 @@ function DemoSection({ version, onChange }: { version: number; onChange: () => v
   }
   return (
     <Section title="Demo deal">
-      <p>A fictional lead with three deals and four investors at different steps, to try the sandbox with. Everything in it is made up. It is removed when the instance switches to the real mode.</p>
+      <p>A fictional lead with {data.demo === 'none' ? 'four deals, one of them closed,' : 'several deals'} and four investors at different steps, to try the sandbox with. Everything in it is made up. It is removed when the instance switches to the real mode.</p>
       {data.demo === 'none' && !signIns && <button type="button" disabled={busy} onClick={add} data-testid="add-demo">Add demo deal</button>}
       {busy && <p role="status">Adding the demo deal. This takes a few seconds.</p>}
       {data.demo === 'adding' && !busy && <p data-testid="demo-state">A demo deal is being added.</p>}

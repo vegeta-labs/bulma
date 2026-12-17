@@ -14,7 +14,7 @@ import { createTestDb, type TestDb } from '../store/testdb.ts'
 import { buildServer } from './app.ts'
 import { createUser, grantRole } from './auth.ts'
 import { DEMO_RUN_LOCK } from './demo.ts'
-import { seedDemo } from './demoSeed.ts'
+import { mailedToken, seedDemo } from './demoSeed.ts'
 import { RETIRED_DEMO_ACCOUNT } from './requests.ts'
 
 const PAYMENT = [
@@ -33,7 +33,7 @@ const PAYMENT = [
 const PW = 'a-long-enough-password'
 const SECRET = Buffer.alloc(20, 9)
 /** Words only the demo's records carry: none may reach a staff screen once it is retired. */
-const DEMO_WORDS = ['Senzu', 'Capsule Angels', 'Kame House', 'Dragon Radar', 'Korin', '.demo.invalid']
+const DEMO_WORDS = ['Senzu', 'Capsule Angels', 'Kame House', 'Dragon Radar', 'Korin', 'Snake Way', 'King Yemma', 'Princess Snake', '.demo.invalid']
 
 let t: TestDb
 /** Mail the real mode would send: a reset for a retired account must not be among it. */
@@ -229,8 +229,33 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
     const reviewer = await staff('ordinary.reviewer@example.test', ['reviewer'])
     const s = await seedDemo(app, t.app, t.keyring, { by: first.id, via: 'button' })
     const run = s.runId
+    // an ordinary deal beside the demo: untouched by the retiring
+    const ownLead = await staff('ordinary.lead@example.test', [])
+    const plainDeal = (await send('POST', '/api/deals', ownLead.h, {})).json().id as string
+    const plainRow = () => one('SELECT to_jsonb(d) AS d FROM deal d WHERE id = $1', [plainDeal])
+    const plainBefore = await plainRow()
+    expect(plainBefore).toBeDefined()
+    // with a company and a controller whose link is out: the retiring voids the demo's links only
+    const [company, contact, investee, plainController] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()]
+    await t.owner.query("INSERT INTO investee_company (id, legal_name, jurisdiction) VALUES ($1, 'Ordinary Ltd', 'GB')", [company])
+    await t.owner.query("INSERT INTO person_version (id, fields) VALUES ($1, '{}')", [contact])
+    await t.owner.query('INSERT INTO investee (id, deal_id, company_id, contact_version) VALUES ($1, $2, $3, $4)', [investee, plainDeal, company, contact])
+    await t.owner.query(
+      `INSERT INTO investee_controller (id, investee_id, name, email, kind, ownership_bps, added_by, link_token_hmac, link_expires_at)
+       VALUES ($1, $2, 'Olive Owner', 'olive@owner.example.test', 'controller', 0, $3, 'an-ordinary-link', now() + interval '7 days')`,
+      [plainController, investee, ownLead.id],
+    )
+    const plainLink = () => one<{ link: string | null; until: string | null }>('SELECT link_token_hmac AS link, link_expires_at::text AS until FROM investee_controller WHERE id = $1', [plainController])
+    const linkBefore = await plainLink()
+    expect(linkBefore.link).not.toBeNull()
     const lead = await signedIn(s.accounts.lead.email, s.accounts.lead.password)
     expect((await send('GET', '/api/session', lead)).statusCode).toBe(200)
+    // a controller's link on the live deal, mailed and not used yet
+    const controller = await send('POST', `/api/deals/${s.deals.live}/controllers`, lead, { name: 'King Yemma', email: 'late@yemma.demo.invalid', kind: 'controller', ownership_bps: 0 })
+    expect(controller.statusCode, controller.body).toBe(200)
+    expect((await send('POST', `/api/deals/${s.deals.live}/controllers/${controller.json().id}/link`, lead, {})).statusCode).toBe(200)
+    const controllerToken = await mailedToken(t.owner, 'late@yemma.demo.invalid', 'controller', 0)
+    expect((await send('POST', '/api/controller/view', {}, { token: controllerToken })).statusCode).toBe(200)
     // the demo deal taken into closing and past it (the seed stops before), with D5's files
     const d5 = await d5Records(s.deals.live, first.id, reviewer.id)
 
@@ -239,14 +264,16 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
     const files = (
       await t.owner.query<{ id: string; storage_key: string }>(
         `SELECT f.id, f.storage_key FROM stored_file f WHERE f.owner_id IN (SELECT e.id FROM legal_entity e JOIN user_account u ON u.id = e.owner_user WHERE u.demo_run = $1)
-         OR f.owner_id IN (SELECT id FROM deal WHERE demo_run = $1) OR f.owner_id IN (SELECT i.id FROM investee i JOIN deal d ON d.id = i.deal_id WHERE d.demo_run = $1)`,
+         OR f.owner_id IN (SELECT id FROM deal WHERE demo_run = $1) OR f.owner_id IN (SELECT i.id FROM investee i JOIN deal d ON d.id = i.deal_id WHERE d.demo_run = $1)
+         OR f.owner_id IN (SELECT c.id FROM investee_controller c JOIN investee i ON i.id = c.investee_id JOIN deal d ON d.id = i.deal_id WHERE d.demo_run = $1)`,
         [run],
       )
     ).rows
-    expect(files.length).toBeGreaterThanOrEqual(12) // three sample PDFs for each of four investors
+    // three sample PDFs for each of four investors and the lead, three from the closed deal's company, two from its controller, its agreement
+    expect(files.length).toBeGreaterThanOrEqual(21)
     for (const f of files) expect(await app.sandboxStorage.get(f.storage_key)).not.toBeNull()
     const deals = await ids('SELECT id FROM deal WHERE demo_run = $1', [run])
-    expect(deals).toEqual(expect.arrayContaining([s.deals.live, s.deals.draft, s.deals.inReview]))
+    expect(deals).toEqual(expect.arrayContaining([s.deals.live, s.deals.draft, s.deals.inReview, s.deals.closed]))
     const D = 'SELECT id FROM deal WHERE demo_run = $1'
     const P = `SELECT id FROM participation WHERE deal_id IN (${D})`
     const E = 'SELECT e.id FROM legal_entity e JOIN user_account u ON u.id = e.owner_user WHERE u.demo_run = $1'
@@ -268,6 +295,11 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
       ...(await ids(`SELECT id FROM entity_party WHERE entity_id IN (${E})`, [run])),
       ...(await ids(`SELECT id::text FROM doc_folder WHERE deal_id IN (${D})`, [run])),
       ...d5.rows.map((r) => r[2]),
+      // the same records as the seed's closed deal made them
+      ...(await ids(`SELECT id::text FROM release_sheet WHERE deal_id IN (${D})`, [run])),
+      ...(await ids(`SELECT id::text FROM disbursement WHERE deal_id IN (${D})`, [run])),
+      ...(await ids(`SELECT id::text FROM certificate WHERE deal_id IN (${D})`, [run])),
+      ...(await ids(`SELECT c.id::text FROM investee_controller c JOIN investee i ON i.id = c.investee_id WHERE i.deal_id IN (${D})`, [run])),
       ...d5.files.map((f) => f.id),
     ]
     const codes = (await t.owner.query<{ c: string }>(`SELECT public_code AS c FROM deal WHERE demo_run = $1 AND public_code IS NOT NULL`, [run])).rows.map(
@@ -277,6 +309,7 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
     const live = {
       party: `SELECT count(*) AS n FROM entity_party WHERE verify_token_hmac IS NOT NULL AND entity_id IN (${E})`,
       investee: `SELECT count(*) AS n FROM investee_link WHERE revoked_at IS NULL AND investee_id IN (SELECT id FROM investee WHERE deal_id IN (${D}))`,
+      controller: `SELECT count(*) AS n FROM investee_controller WHERE link_token_hmac IS NOT NULL AND investee_id IN (SELECT id FROM investee WHERE deal_id IN (${D}))`,
       member: 'SELECT count(*) AS n FROM member_invite WHERE revoked_at IS NULL AND syndicate_id IN (SELECT id FROM syndicate WHERE demo_run = $1)',
       targeted: `SELECT count(*) AS n FROM targeted_invite WHERE revoked_at IS NULL AND consumed_at IS NULL AND deal_id IN (${D})`,
     }
@@ -394,6 +427,10 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
 
     // party, investee, syndicate and targeted links all spent
     for (const [k, q] of Object.entries(live)) expect([k, (await one<{ n: string }>(q, [run])).n]).toEqual([k, '0'])
+
+    expect((await send('POST', '/api/controller/view', {}, { token: controllerToken })).statusCode).toBe(404)
+    expect(await plainRow()).toEqual(plainBefore)
+    expect(await plainLink()).toEqual(linkBefore)
 
     // files: rows and keys gone, the stored bytes queued, the sandbox's in-memory copies dropped
     expect((await one<{ n: string }>('SELECT count(*) AS n FROM stored_file WHERE id = ANY($1::uuid[])', [files.map((f) => f.id)])).n).toBe('0')

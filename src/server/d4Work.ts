@@ -296,9 +296,12 @@ export function registerD4Work(app: FastifyInstance, d: D4WorkDeps) {
         note: r.state === 'closing' ? 'Closing.' : 'The lead asked to close.',
       })
 
-    // R-CLS-06: a release sheet waits for a second person
+    // R-CLS-06: a release sheet waits for a second person, while one can still approve it: a payout accepted as an exception
+    // settles the deal and leaves the sheet nobody approved behind, and while a payout is being sorted out approving is refused
     for (const r of await rows<{ id: string; deal_id: string; amount_minor: string; currency: string; prepared_at: Date }>(
-      `SELECT id, deal_id, amount_minor::text AS amount_minor, currency, prepared_at FROM release_sheet WHERE voided_at IS NULL AND approved_by IS NULL`,
+      `SELECT s.id, s.deal_id, s.amount_minor::text AS amount_minor, s.currency, s.prepared_at FROM release_sheet s JOIN deal d ON d.id = s.deal_id
+        WHERE s.voided_at IS NULL AND s.approved_by IS NULL AND d.state = 'closing'
+          AND NOT EXISTS (SELECT 1 FROM disbursement y WHERE y.deal_id = s.deal_id AND y.exception = 'open')`,
     ))
       await add(r.deal_id, {
         ...base,

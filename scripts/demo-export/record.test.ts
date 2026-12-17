@@ -8,6 +8,8 @@ import {
   scenarioProblems,
   type Snapshot,
   getKey,
+  mailedTokens,
+  notTaken,
   postKey,
   replaceSecrets,
   secretsIn,
@@ -63,6 +65,20 @@ describe('demo export: what the pack records', () => {
     expect(tokensIn(['/login?next=%2Finvite%3Ftoken%3DQ1w2E3r4%26x%3D1', '/x?token=a%zz']).sort()).toEqual(['Q1w2E3r4', 'a%zz'])
   })
 
+  it("TC-DEMO-12 the company's and the controller's link tokens are read from the mail; a missing one stops the export", () => {
+    const investee = 'Send the papers: http://127.0.0.1/investee?token=Inv3stee-token_0123456789'
+    const controller = 'Confirm who you are: http://127.0.0.1/controller?token=C0ntroller-token_0123456789'
+    expect(mailedTokens(['Hello', investee, controller, `Again: ${investee}`])).toEqual(['Inv3stee-token_0123456789', 'C0ntroller-token_0123456789'])
+    expect(() => mailedTokens([investee])).toThrow('no mail holds a /controller link')
+    expect(() => mailedTokens([controller, 'http://127.0.0.1/investee?token='])).toThrow('no mail holds a /investee link')
+  })
+
+  it("TC-DEMO-11 only the one download of all an investment's files is left out of the pack", () => {
+    const p = '/api/my/participations/705ec560-0268-4b30-94f4-ea1b9fb8ee60'
+    expect(notTaken(`${p}/documents/all`)).toBe(true)
+    for (const h of [`${p}/documents`, `${p}/certificate`, `${p}/signed`, `${p}/signed-agreement`, `/api/x${p}/documents/all`, `${p}/documents/all/x`]) expect(notTaken(h), h).toBe(false)
+  })
+
   it('TC-DEMO-12 a field not on the reviewed list stops the export; ids as keys pass; the list holds no secret-looking name', () => {
     const allowed = new Set(['rows', 'name', 'counts'])
     expect(
@@ -73,8 +89,9 @@ describe('demo export: what the pack records', () => {
     ).toEqual(['password_hash', 'session_token'])
     expect(unknownFields({ rows: [], name: null }, allowed)).toEqual([])
     const risky = [...ALLOWED_FIELDS].filter((f) => /token|secret|password|recovery|cookie|session|hash|mfa_|private|key_id|wrapped/i.test(f))
-    // looked at: a yes/no of the session, and the name of a question's text
-    expect(risky).toEqual(['mustChangePassword', 'question_private_finance/default'])
+    // looked at: a yes/no of the session, the name of a question's text, and the content hashes of the final amounts and of the
+    // release sheet's figures, which the screens show
+    expect(risky).toEqual(['mustChangePassword', 'question_private_finance/default', 'projection_hash', 'snapshot_hash'])
     // the files' list adds the evidence packs' and the investors list's names; looked at: how a content hash was made, a
     // signature's id, the name of a text
     const riskyInFiles = [...FILE_FIELDS].filter(
@@ -119,6 +136,46 @@ describe('demo export: what the pack records', () => {
 
 describe('demo export: the recorded screens match the scenario', () => {
   const live = 'd1'
+  const closed = 'd2'
+  const ids = { live, closed, closedOn: '2026-10-19' }
+  const bank = { account_number: '00112233', sort_code: '00-11-22' }
+  const tasks = () => ({
+    tasks: ['amounts', 'company_papers', 'signing', 'payout', 'documents'].map((stage) => ({ stage, status: 'done' })),
+    bank_account: { current: { account_fields: { ...bank } } },
+  })
+  // worked by hand (plan §8.1), not taken from the scenario
+  const past = [
+    { name: 'Son Goku', invested: '1500000', fee: '30000', received: '1530000', micro: '10000000000' },
+    { name: 'Yamcha', invested: '3000000', fee: '60000', received: '3060000', micro: '20000000000' },
+    { name: 'Tien', invested: '750000', fee: '15000', received: '765000', micro: '5000000000' },
+  ]
+  const closedReads = (): Snapshot['get'] => {
+    const json = (body: unknown) => ({ status: 200, body })
+    const pdf = { status: 200, file: { path: 'files/x/x.pdf', type: 'application/pdf' } }
+    return {
+      [getKey('lead', `/api/deals/${closed}/final-amounts`)]: json({
+        wire_minor: '5250000',
+        lines: past.map((p) => ({ name: p.name, invested_minor: p.invested, micro_shares: p.micro })),
+      }),
+      [getKey('lead', `/api/deals/${closed}/after-close`)]: json({
+        state: 'closed',
+        people: past.map((p) => ({ investor: p.name, received_minor: p.received, final_fees_minor: p.fee, invested_minor: p.invested })),
+        totals: { received_minor: '5355000', final_fees_minor: '105000', invested_minor: '5250000' },
+      }),
+      [getKey('lead', `/api/deals/${closed}/closing-tasks`)]: json(tasks()),
+      [getKey('reviewer', `/api/review/deals/${closed}/closing-tasks`)]: json(tasks()),
+      [getKey('reviewer', `/api/review/deals/${closed}/release-sheet`)]: json({
+        sheet: { status: 'approved', amount_minor: '5250000', account_fields: { ...bank }, prepared_by: 'a', approved_by: 'b' },
+      }),
+      [getKey('reviewer', `/api/review/deals/${closed}/payouts`)]: json({ payouts: [{ amount_minor: '5250000', paid_on: '2026-10-19', exception: 'none' }] }),
+      [getKey('investor', `/api/my/deals/${closed}`)]: json({
+        investment_records: [{ participation: 'p2', invested_minor: '1500000', micro_shares: '10000000000', share_price_micros: '1500000' }],
+      }),
+      'investor GET /api/my/participations/p2/certificate': pdf,
+      'investor GET /api/my/participations/p2/signed': pdf,
+      'investor GET /api/my/participations/p2/signed-agreement': pdf,
+    }
+  }
   const status = { kyc_in_review: 'verifying', to_sign: 'to_sign', to_pay: 'to_pay', funded: 'funded' } as const
   const good = (): Snapshot => ({
     format: 1,
@@ -142,17 +199,18 @@ describe('demo export: the recorded screens match the scenario', () => {
       },
       'investor GET /api/my/participations/p1/instructions': { status: 200, body: { due_minor: '1020000' } },
       'investor GET /api/instructions/verify?token=demo-token-1': { status: 200, body: { valid: true } },
+      ...closedReads(),
     },
     post: { [postKey('investor', `/api/my/deals/${live}/quote`, { commitment_minor: '1000000' })]: { status: 200, body: { due_minor: '1020000' } } },
   })
 
   it('TC-DEMO-10 the export stops when a total, a row, the amount to pay, the quote or the check differs from the scenario', () => {
-    expect(scenarioProblems(good(), { live })).toEqual([])
-    expect(scenarioProblems(good(), { live: 'other' })).toEqual(["the lead's investor list was not read"])
+    expect(scenarioProblems(good(), ids)).toEqual([])
+    expect(scenarioProblems(good(), { ...ids, live: 'other' })).toEqual(["the lead's investor list was not read"])
     const tamper = (f: (s: Snapshot) => void) => {
       const s = good()
       f(s)
-      return scenarioProblems(s, { live })
+      return scenarioProblems(s, ids)
     }
     const panel = (s: Snapshot) =>
       s.get[getKey('lead', `/api/deals/${live}/panel`)]!.body as { metrics: Record<string, string>; rows: Array<Record<string, unknown>> }
@@ -164,5 +222,57 @@ describe('demo export: the recorded screens match the scenario', () => {
     expect(tamper((s) => (s.get['investor GET /api/instructions/verify?token=demo-token-1']!.body = { valid: false }))).toEqual([
       'payment details check: false, expected true',
     ])
+  })
+
+  it('TC-DEMO-09 the export stops when anything the closed deal shows differs from the figures worked by hand', () => {
+    const at = (s: Snapshot, key: string) => s.get[key]!.body as Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
+    const FINAL = getKey('lead', `/api/deals/${closed}/final-amounts`)
+    const AFTER = getKey('lead', `/api/deals/${closed}/after-close`)
+    const LEAD_TASKS = getKey('lead', `/api/deals/${closed}/closing-tasks`)
+    const TASKS = getKey('reviewer', `/api/review/deals/${closed}/closing-tasks`)
+    const SHEET = getKey('reviewer', `/api/review/deals/${closed}/release-sheet`)
+    const PAID = getKey('reviewer', `/api/review/deals/${closed}/payouts`)
+    const MINE = getKey('investor', `/api/my/deals/${closed}`)
+    const stages = 'amounts done, company_papers done, signing done, payout done, documents done'
+    const account = '{"account_number":"00112233","sort_code":"00-11-22"}'
+    const cases: Array<[(s: Snapshot) => unknown, string]> = [
+      [(s) => (at(s, FINAL).wire_minor = '5249999'), 'amount for the company: 5249999, expected 5250000'],
+      [(s) => (at(s, FINAL).lines[1].invested_minor = '1'), 'Yamcha invested: 1, expected 3000000'],
+      [(s) => (at(s, FINAL).lines[2].micro_shares = '5000'), 'Tien shares: 5000, expected 5000000000'],
+      [(s) => at(s, FINAL).lines.push({ name: 'Krillin' }), 'final amounts: Son Goku, Yamcha, Tien, Krillin, expected Son Goku, Yamcha, Tien'],
+      [(s) => (at(s, AFTER).state = 'settled'), 'state: settled, expected closed'],
+      [(s) => at(s, AFTER).people.push({ investor: 'Krillin' }), 'people: Son Goku, Yamcha, Tien, Krillin, expected Son Goku, Yamcha, Tien'],
+      [(s) => (at(s, AFTER).people[0].received_minor = '1'), 'Son Goku received: 1, expected 1530000'],
+      [(s) => (at(s, AFTER).people[1].invested_minor = '1'), 'Yamcha invested, after closing: 1, expected 3000000'],
+      [(s) => (at(s, AFTER).people[0].final_fees_minor = '1'), 'Son Goku lead fee: 1, expected 30000'],
+      [(s) => (at(s, AFTER).totals.received_minor = '1'), 'total received: 1, expected 5355000'],
+      [(s) => (at(s, AFTER).totals.final_fees_minor = '1'), 'total lead fees: 1, expected 105000'],
+      [(s) => (at(s, AFTER).totals.invested_minor = '1'), 'total invested: 1, expected 5250000'],
+      [(s) => (at(s, TASKS).tasks[4].status = 'open'), `stages (reviewer): ${stages.replace('documents done', 'documents open')}, expected ${stages}`],
+      [(s) => at(s, LEAD_TASKS).tasks.pop(), `stages (lead): ${stages.replace(', documents done', '')}, expected ${stages}`],
+      [
+        (s) => (at(s, LEAD_TASKS).bank_account.current.account_fields.account_number = '1'),
+        `company account (lead): {"account_number":"1","sort_code":"00-11-22"}, expected ${account}`,
+      ],
+      [(s) => (at(s, SHEET).sheet.status = 'prepared'), 'release sheet: prepared, expected approved'],
+      [(s) => (at(s, SHEET).sheet.amount_minor = '1'), 'release sheet amount: 1, expected 5250000'],
+      [(s) => (at(s, SHEET).sheet.account_fields = null), `release sheet account: null, expected ${account}`],
+      [(s) => (at(s, SHEET).sheet.approved_by = 'a'), 'release sheet signed off by two people: false, expected true'],
+      [(s) => (at(s, PAID).payouts[0].exception = 'accepted'), 'payouts: 5250000 on 2026-10-19, exception accepted, expected 5250000 on 2026-10-19, exception none'],
+      [(s) => (at(s, PAID).payouts[0].paid_on = '2026-11-02'), 'payouts: 5250000 on 2026-11-02, exception none, expected 5250000 on 2026-10-19, exception none'],
+      [(s) => (at(s, MINE).investment_records[0].invested_minor = '1'), 'own investment: 1, expected 1500000'],
+      [(s) => (at(s, MINE).investment_records[0].micro_shares = '1'), 'own shares: 1, expected 10000000000'],
+      [(s) => (at(s, MINE).investment_records[0].share_price_micros = '1'), 'own share price: 1, expected 1500000'],
+      [(s) => delete s.get['investor GET /api/my/participations/p2/certificate'], 'own file certificate: undefined, expected application/pdf'],
+    ]
+    for (const [tamper, problem] of cases) {
+      const s = good()
+      tamper(s)
+      expect(scenarioProblems(s, ids)).toEqual([`closed deal, ${problem}`])
+    }
+    // not read at all is a problem too, not a pass
+    const none = good()
+    for (const k of Object.keys(closedReads())) delete none.get[k]
+    expect(scenarioProblems(none, ids).length).toBeGreaterThan(20)
   })
 })
