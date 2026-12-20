@@ -2,6 +2,39 @@
 
 Only what is built, tested and in the tagged version is listed. Format: [release notes template](release-notes-template.md).
 
+## v0.4.1 (2026-12-20): Easier to deploy, upgrade and restore, and an admin can see mail that could not be sent
+
+Someone who had never seen the code deployed 0.4.0 from the public documents alone. It worked in the end, but two steps failed as written and some faults stayed out of sight. This version fixes what they ran into. **Coming from 0.4.0 or earlier, do the [two extra steps](upgrade-and-backup.md#from-040-or-earlier) before you change version.**
+
+- **Mail that could not be sent.** In the real mode, an admin's **Home** lists mail the mail server did not take (50 at most, with the total): the address, the kind of mail, the reason in plain words, the next try and what to do. Urgent notices about payment, such as "do not send money", come first. It also says when mail is waiting untried, or when no mail server is set up. Before, an admin could not see any of this in the app.
+- **Operator profile.** The form is now filled in with what is saved. Before, it came back empty after approval, and asking for the switch to the real mode was refused for answers already given.
+- **Building the image.** On a new machine, `docker compose build` could fail with `already exists`. The image is now built once, for all services.
+- **Payment instructions file.** If the file is missing, the app does not start and says so. Before, Docker made a folder of that name and the app ran without payment details.
+- **Your own settings stay out of the way of upgrades.** The port is `BULMA_PORT` in `.env`, and your own Compose entries go in `deploy/compose.local.yml`, which Git ignores.
+- **Documents.** New or rewritten: what to back up, upgrading, restoring on a fresh machine, reverse proxy examples, the proxy's address, the order of the steps to the real mode, and how to write a regime pack.
+
+### Gates
+- Only admins can see the list of mail that could not be sent, and only in the real mode. It never shows the subject, the text or the deal.
+- The operator profile, and the request to switch to the real mode, are refused from a page that was opened before someone else changed the profile. The page then shows what is saved now. A page left open during the upgrade asks to be reloaded.
+
+### Warnings
+No change.
+
+### Calculations
+No change.
+
+### Other changes
+- The expiry job now also clears a release sheet that was prepared, never approved and left behind when its payout was accepted as an exception, with the company account it shows, when the deal's payment records reach the end of their period. Before, they were kept for good.
+- The mail that tells staff not to pay the company on a voided release sheet now counts as an urgent notice, as the notices to investors do, so it is also sent to a signer whose account has been disabled. Its words are unchanged.
+- On an admin's **Home**, a list that could not be loaded now says so, with **Try again**. Before, it could look empty or not set up.
+- Upgrading from 0.4.0 changes nothing in the database or the regime packs.
+
+Checked on the release branch on 2026-12-17, run locally:
+- Unit and real-database tests: 1,550 of 1,550 pass.
+- Browser tests: 56 of 56 pass.
+- Deliberate code breakages: of the 439 that the main changes could affect, 276 were run and all are caught, two of them only after their tests were made stricter. The other 163, in the code for accounts and identity checks, were not run again. Those that the later review fixes could affect were run and are caught. The last full run was on 2026-12-14, before 0.3.0: 2,801 of 2,801 caught.
+- Deployment: someone who had not seen the code followed the new documents through an upgrade from 0.4.0, the switch to the real mode, a restore and a roll back. The documents were corrected after that. A roll back now means restoring the backup on another machine at the earlier version; the machine in use is only stopped, not changed. The backup makes its three files in one step and says it is made only when all three are, and it reads the files through the app's own image.
+
 ## v0.4.0 (2026-12-17): A closed deal in the demo, and the approved release sheet stays on the review page after closing
 
 The demo used to stop before closing. It now has a fourth deal, Snake Way Logistics Ltd, taken all the way from launch to closed: three investors, £52,500.00 paid to the company, and an investment certificate for each of them. Like the rest of the demo, the company, the people and the money are made up.

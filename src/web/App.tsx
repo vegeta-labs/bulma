@@ -1,5 +1,5 @@
 // Operator console for D0. Investor and lead screens arrive with D1 to D4. All text is ours; nothing is inlined (CSP).
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { api, ApiError, setCsrf, type Blocker } from './api.ts'
 import { here } from './browser.ts'
 import { CheckEmail, Forgot, InvestorHome, MfaSetup, Register, RetentionSettings, ReviewQueue, SandboxOutbox, TokenPage } from './Investor.tsx'
@@ -17,6 +17,8 @@ import { CertificateTemplateSection } from './AfterClose.tsx'
 import { OpsMoney } from './Money.tsx'
 import { InvesteePage, JoinSyndicate, SyndicatePage, SyndicatesHome } from './Syndicates.tsx'
 import { ControllerPage } from './Controllers.tsx'
+import { UnsentMailSection } from './UnsentMail.tsx'
+import { refilled, sameProfileValue, type OperatorProfile } from '../lib/instance.ts'
 
 interface User { id: string; email: string; name: string; roles: string[]; mustChangePassword: boolean; emailVerified: boolean; mfaOn: boolean }
 interface Notice { mode: 'sandbox' | 'real'; banner: string | null; version: string }
@@ -36,8 +38,26 @@ const STATUS_LABEL: Record<string, string> = { authorised_firm: 'Authorised firm
 function useLoad<T>(path: string) {
   const [data, setData] = useState<T | null>(null)
   const [error, setError] = useState('')
+  const asked = useRef(0)
+  const shown = useRef(0)
+  const failed = useRef(0)
   const reload = useCallback(() => {
-    api<T>(path).then(setData, (e: Error) => setError(e.message))
+    const n = ++asked.current
+    api<T>(path).then(
+      (d) => {
+        // older than what is on the page: dropped, or a form would take it for news. One that no newer answer has replaced
+        // is shown even when a later request is under way or failed.
+        if (n < shown.current) return
+        shown.current = n
+        setData(d)
+        if (n > failed.current) setError('')
+      },
+      (e: Error) => {
+        if (n < Math.max(shown.current, failed.current)) return
+        failed.current = n
+        setError(e.message)
+      },
+    )
   }, [path])
   useEffect(reload, [reload])
   return { data, error, reload }
@@ -121,16 +141,55 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   return <section className="card"><h2>{title}</h2>{children}</section>
 }
 
-function ModeSection({ version, onChange }: { version: number; onChange: () => void }) {
-  const { data, reload } = useLoad<Instance>('/api/instance')
+/** An empty list and a list that could not be read are not the same thing. */
+function NotLoaded({ error, reload, stale = false }: { error: string; reload: () => void; stale?: boolean }) {
+  if (!error) return null
+  return (
+    <div className="problem" role="alert">
+      <p>This could not be loaded: {error}{stale ? ' What you see is from the last time it could.' : ''}</p>
+      <button type="button" className="secondary" onClick={reload}>Try again</button>
+    </div>
+  )
+}
+
+type Loaded<T> = ReturnType<typeof useLoad<T>>
+
+/** The instance mode and the demo deal read the instance once: the demo deal never hides on a load the mode box shows as failed. */
+function InstanceSections({ version, onChange }: { version: number; onChange: () => void }) {
+  const instance = useLoad<Instance>('/api/instance')
+  const { reload } = instance
   useEffect(reload, [version, reload])
+  return (
+    <>
+      <ModeSection instance={instance} onChange={onChange} />
+      <DemoSection instance={instance} onChange={onChange} />
+    </>
+  )
+}
+
+function ModeSection({ instance, onChange }: { instance: Loaded<Instance>; onChange: () => void }) {
+  const { data, error: notLoaded, reload } = instance
   const [status, setStatus] = useState('')
   const [person, setPerson] = useState('')
   const [on, setOn] = useState('')
   const [error, setError] = useState<unknown>(null)
   const [sent, setSent] = useState(false)
-  if (!data) return null
-  const body = { regulatory_status: status || null, accountable_person: person || null, accountable_confirmed_on: on || null }
+  // R-OP-02: filled in with what is stored; on every later load a field the admin has edited is kept
+  const loaded = useRef<OperatorProfile>({ regulatory_status: null, accountable_person: null, accountable_confirmed_on: null })
+  // before the page is drawn: `seen` below must never go out beside fields still holding the older values
+  useLayoutEffect(() => {
+    if (!data) return
+    const before = loaded.current
+    loaded.current = data
+    setStatus((v) => refilled(v, before.regulatory_status, data.regulatory_status))
+    setPerson((v) => refilled(v, before.accountable_person, data.accountable_person))
+    setOn((v) => refilled(v, before.accountable_confirmed_on, data.accountable_confirmed_on))
+  }, [data])
+  if (!data) return notLoaded ? <Section title="Instance mode"><NotLoaded error={notLoaded} reload={reload} /></Section> : null
+  const seen = { regulatory_status: data.regulatory_status, accountable_person: data.accountable_person, accountable_confirmed_on: data.accountable_confirmed_on }
+  const savedNow = (typed: string, stored: string | null, words = stored) =>
+    sameProfileValue(typed, stored) ? null : <p className="hint" data-testid="saved-now">Saved now: {words ?? 'nothing'}. Yours replaces it once approved.</p>
+  const body = { seen, regulatory_status: status || null, accountable_person: person || null, accountable_confirmed_on: on || null }
   const send = async (path: string) => {
     setError(null)
     setSent(false)
@@ -141,10 +200,12 @@ function ModeSection({ version, onChange }: { version: number; onChange: () => v
       onChange()
     } catch (x) {
       setError(x)
+      reload() // refused because the profile changed: show what is saved now
     }
   }
   return (
     <Section title="Instance mode">
+      <NotLoaded error={notLoaded} reload={reload} stale />
       <p>Mode: <strong data-testid="mode">{data.mode === 'real' ? 'Real' : 'Sandbox'}</strong>. Active pack: <span data-testid="active-pack">{data.active_pack}</span>.</p>
       {data.mode === 'sandbox' && data.blockers.length > 0 && (
         <>
@@ -160,9 +221,12 @@ function ModeSection({ version, onChange }: { version: number; onChange: () => v
             {Object.entries(STATUS_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
           </select>
         </label>
+        {savedNow(status, data.regulatory_status, data.regulatory_status && STATUS_LABEL[data.regulatory_status])}
         <label>{data.accountable_label}<input value={person} maxLength={200} onChange={(e) => setPerson(e.target.value)} /></label>
+        {savedNow(person, data.accountable_person)}
         <p className="hint">{data.accountable_note}</p>
         <label>Date they confirmed<input type="date" value={on} onChange={(e) => setOn(e.target.value)} /></label>
+        {savedNow(on, data.accountable_confirmed_on)}
         <Problem error={error} />
         {sent && <p role="status">Sent. It takes effect when an admin approves it below.</p>}
         <div className="row">
@@ -177,13 +241,13 @@ function ModeSection({ version, onChange }: { version: number; onChange: () => v
 interface SignIn { as: string; name: string; email: string; password: string }
 
 /** R-DEMO-03, R-DEMO-08: sandbox only; the sign-ins come back once and are kept only on this screen until it is left. */
-function DemoSection({ version, onChange }: { version: number; onChange: () => void }) {
-  const { data, reload } = useLoad<Instance>('/api/instance')
-  useEffect(reload, [version, reload])
+function DemoSection({ instance, onChange }: { instance: Loaded<Instance>; onChange: () => void }) {
+  const { data, error: notLoaded, reload } = instance
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [signIns, setSignIns] = useState<SignIn[] | null>(null)
-  if (!data || data.mode !== 'sandbox') return null
+  // not read, or the last refresh failed (the instance may have switched since): the mode box above says so, with "Try again" for both
+  if (!data || notLoaded || data.mode !== 'sandbox') return null
   const add = async () => {
     setError(null)
     setBusy(true)
@@ -193,6 +257,7 @@ function DemoSection({ version, onChange }: { version: number; onChange: () => v
       onChange()
     } catch (x) {
       setError(x)
+      onChange() // refused because the instance switched since: the whole page reads it again (the banner too), and the demo deal goes
     } finally {
       setBusy(false)
     }
@@ -226,7 +291,7 @@ function DemoSection({ version, onChange }: { version: number; onChange: () => v
 }
 
 function RequestsSection({ me, version, onChange }: { me: User; version: number; onChange: () => void }) {
-  const { data, reload } = useLoad<{ requests: Req[] }>('/api/requests')
+  const { data, error: notLoaded, reload } = useLoad<{ requests: Req[] }>('/api/requests')
   const [error, setError] = useState<unknown>(null)
   useEffect(reload, [version, reload])
   const decide = async (id: string, what: 'approve' | 'reject') => {
@@ -241,7 +306,8 @@ function RequestsSection({ me, version, onChange }: { me: User; version: number;
   return (
     <Section title="Changes waiting for an admin">
       <Problem error={error} />
-      {!data?.requests.length && <p>Nothing has been asked yet.</p>}
+      <NotLoaded error={notLoaded} reload={reload} stale={!!data} />
+      {!notLoaded && data?.requests.length === 0 && <p>Nothing has been asked yet.</p>}
       <ul className="list">
         {data?.requests.map((r) => (
           <li key={r.id}>
@@ -263,7 +329,7 @@ function RequestsSection({ me, version, onChange }: { me: User; version: number;
 }
 
 function PacksSection({ version, onChange }: { version: number; onChange: () => void }) {
-  const { data, reload } = useLoad<{ format_passed: string; packs: Pack[] }>('/api/packs')
+  const { data, error: notLoaded, reload } = useLoad<{ format_passed: string; packs: Pack[] }>('/api/packs')
   const [json, setJson] = useState('')
   const [error, setError] = useState<unknown>(null)
   useEffect(reload, [version, reload])
@@ -290,6 +356,7 @@ function PacksSection({ version, onChange }: { version: number; onChange: () => 
   return (
     <Section title="Regime packs">
       <p className="hint" data-testid="format-passed">{data?.format_passed}</p>
+      <NotLoaded error={notLoaded} reload={reload} stale={!!data} />
       <Problem error={error} />
       <ul className="list">
         {data?.packs.map((p) => (
@@ -316,7 +383,7 @@ function PacksSection({ version, onChange }: { version: number; onChange: () => 
 }
 
 function PeopleSection({ me, onChange, version }: { me: User; onChange: () => void; version: number }) {
-  const { data, reload } = useLoad<{ users: Person[] }>('/api/users')
+  const { data, error: notLoaded, reload } = useLoad<{ users: Person[] }>('/api/users')
   const [email, setEmail] = useState('')
   const [name, setName] = useState('')
   const [password, setPassword] = useState('')
@@ -343,6 +410,7 @@ function PeopleSection({ me, onChange, version }: { me: User; onChange: () => vo
   }
   return (
     <Section title="People and roles">
+      <NotLoaded error={notLoaded} reload={reload} stale={!!data} />
       <Problem error={error} />
       <ul className="list">
         {data?.users.map((u) => (
@@ -374,7 +442,7 @@ function PeopleSection({ me, onChange, version }: { me: User; onChange: () => vo
 }
 
 function FeesSection() {
-  const { data, reload } = useLoad<{ fee_config: Fee | null }>('/api/fee-config')
+  const { data, error: notLoaded, reload } = useLoad<{ fee_config: Fee | null }>('/api/fee-config')
   const [f, setF] = useState({ rate_bps: '0', min_minor: '0', max_minor: '0', surcharge_threshold_minor: '0', surcharge_bps: '0' })
   const [error, setError] = useState<unknown>(null)
   const save = async (e: FormEvent) => {
@@ -395,7 +463,8 @@ function FeesSection() {
   )
   return (
     <Section title="Platform fee">
-      <p>{data?.fee_config ? `Version ${data.fee_config.version}: ${data.fee_config.rate_bps} bps, minimum ${data.fee_config.min_minor}, maximum ${data.fee_config.max_minor} (minor units).` : 'Not configured. The software ships with no price.'}</p>
+      <NotLoaded error={notLoaded} reload={reload} stale={!!data} />
+      <p>{!data ? '' : data.fee_config ? `Version ${data.fee_config.version}: ${data.fee_config.rate_bps} bps, minimum ${data.fee_config.min_minor}, maximum ${data.fee_config.max_minor} (minor units).` : 'Not configured. The software ships with no price.'}</p>
       <form onSubmit={save}>
         {field('rate_bps', 'Rate (basis points)')}
         {field('min_minor', 'Minimum (minor units)')}
@@ -418,6 +487,7 @@ function AuditSection({ version }: { version: number }) {
   }, [version]) // eslint-disable-line
   return (
     <Section title="Audit log">
+      <NotLoaded error={verify.error || head.error} reload={() => { verify.reload(); head.reload() }} stale={!!verify.data} />
       <p data-testid="audit-state">{verify.data?.ok ? `Chain checks out: ${verify.data.count} records.` : verify.data ? `Chain broken at record ${verify.data.badSeq}.` : ''}</p>
       <p className="hint">This finds tampering; it cannot prevent it. Export the head below and keep it somewhere the database's operators cannot change.</p>
       <p className="mono">{head.data?.head ? `${head.data.head.seq} ${head.data.head.hash}` : ''}</p>
@@ -523,6 +593,7 @@ export function App() {
         {ready && !joining && user.roles.includes('approver') && path === '/approvals' && <MailWordingApprovals />}
         {ready && !joining && user.roles.includes('approver') && inPath('/approvals/changes') && <ChangeApproval key={path} cid={inPath('/approvals/changes')!} />}
         {ready && !joining && user.roles.includes('approver') && inPath('/approvals') && !inPath('/approvals/changes') && <ContentApproval key={path} id={inPath('/approvals')!} />}
+        {ready && !joining && home && isAdmin && notice?.mode === 'real' && <UnsentMailSection />}
         {ready && !joining && home && user.roles.includes('reviewer') && <ReviewQueue />}
         {ready && !joining && home && user.roles.includes('reviewer') && <LinkApprovals />}
         {ready && !joining && home && (user.roles.includes('reviewer') || isAdmin) && <MoneyDeals />}
@@ -530,8 +601,7 @@ export function App() {
         {ready && !joining && home && user.roles.includes('reviewer') && <HoldsSection />}
         {ready && !joining && home && isAdmin && (
           <>
-            <ModeSection version={version} onChange={bump} />
-            <DemoSection version={version} onChange={bump} />
+            <InstanceSections version={version} onChange={bump} />
             <RequestsSection me={user} version={version} onChange={bump} />
             <PacksSection version={version} onChange={bump} />
             <PeopleSection me={user} version={version} onChange={bump} />

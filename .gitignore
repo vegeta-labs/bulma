@@ -11,6 +11,7 @@ playwright-report/
 *.local
 /secrets/
 /config/local/
+/deploy/compose.local.yml
 test-results-db.txt
 *.dump
 

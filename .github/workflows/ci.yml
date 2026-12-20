@@ -54,6 +54,13 @@ jobs:
           if [ -f private/identity-names.txt ]; then npm run demo:pack; else npm run demo:pack -- --without-names; fi
       - name: Tests and due cases
         run: npm run coverage:check
+      - name: The compose files load, alone and with the real-mode and local files
+        run: |
+          docker compose config -q
+          COMPOSE_FILE=docker-compose.yml:deploy/compose.real.yml docker compose config -q
+          printf 'services:\n  app:\n    secrets: [smtp_password]\nsecrets:\n  smtp_password: { file: ./secrets/smtp_password }\n' > deploy/compose.local.yml
+          COMPOSE_FILE=docker-compose.yml:deploy/compose.real.yml:deploy/compose.local.yml docker compose config -q
+          rm deploy/compose.local.yml
       - name: The README steps work on a Linux host
         run: |
           docker compose build -q

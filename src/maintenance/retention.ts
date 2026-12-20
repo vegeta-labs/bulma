@@ -412,8 +412,9 @@ async function clearOldTransactions(db: Db, k: Keyring, cutoff: string): Promise
       )
     ).rowCount!
     // Codex r1 #18: the company's side, free when the deal is not held. A payout counts from the day it was paid (or came
-    // back) once it is no longer open; a sheet from the last of its payouts' days or the day it was voided (a sheet with
-    // neither is not finished), with no payout on it still open; an account from when it was given or decided, once no
+    // back) once it is no longer open; a sheet from the last of its payouts' days or the day it was voided, with no payout on it
+    // still open; a sheet with neither goes with the payouts that settled its deal (accepted with no approved sheet), and is not
+    // finished before that; an account from when it was given or decided, once no
     // sheet still shows it and it was refused or replaced or its deal ended (an open payout keeps the deal in closing).
     const dealFree = 'NOT EXISTS (SELECT 1 FROM deal d WHERE d.id = x.deal_id AND d.retention_hold)'
     const blankFields = "(SELECT coalesce(jsonb_object_agg(k, $2::text), '{}'::jsonb) FROM jsonb_object_keys(x.account_fields) k)"
@@ -425,7 +426,10 @@ async function clearOldTransactions(db: Db, k: Keyring, cutoff: string): Promise
         `UPDATE release_sheet x SET payee = $2, account_fields = ${blankFields}, ${keep('no_wire_note')}, redacted_at = clock_timestamp()
           WHERE x.redacted_at IS NULL AND ${dealFree}
             AND NOT EXISTS (SELECT 1 FROM disbursement y WHERE y.release_sheet_id = x.id AND y.exception = 'open')
-            AND greatest(x.voided_at::date, (SELECT max(${lastDay('y')}) FROM disbursement y WHERE y.release_sheet_id = x.id)) <= $1::date`,
+            AND coalesce(
+                  greatest(x.voided_at::date, (SELECT max(${lastDay('y')}) FROM disbursement y WHERE y.release_sheet_id = x.id)),
+                  (SELECT max(${lastDay('y')}) FROM disbursement y JOIN deal d ON d.id = y.deal_id WHERE d.id = x.deal_id AND d.state IN ('settled', 'closed'))
+                ) <= $1::date`,
         [cutoff, REMOVED],
       )
     ).rowCount!

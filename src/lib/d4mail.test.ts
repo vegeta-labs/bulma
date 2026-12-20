@@ -22,7 +22,7 @@ import {
   type InvestorAction,
   type UrgentKind,
 } from './mailContent.ts'
-import { decideSend, MAX_ATTEMPTS, nextAttemptAt, RETRY_MINUTES, type Audience, type SendFacts } from './outbox.ts'
+import { AUDIENCE_KINDS, decideSend, mailErrorWords, MAX_ATTEMPTS, nextAttemptAt, RETRY_MINUTES, UNSENT_WORDS, unsentSince, type Audience, type SendFacts } from './outbox.ts'
 
 const user = (over: Partial<NonNullable<SendFacts['user']>> = {}) => ({ email: 'now@example.test', disabled: false, anonymised: false, ...over })
 const sandbox = (over: Partial<SendFacts> = {}): SendFacts => ({ modeNow: 'sandbox', ...over })
@@ -102,6 +102,36 @@ describe('mail queue rules (R23, R-NTF-02)', () => {
     for (let i = 1; i < waits.length; i++) expect(waits[i]!).toBeGreaterThan(waits[i - 1]!)
     expect(nextAttemptAt(6, t)).toBeNull()
     expect(nextAttemptAt(7, t)).toBeNull()
+  })
+})
+
+describe('mail that could not be sent (R-NTF-02)', () => {
+  it('TC-NTF-04 waiting counts from 10 minutes after it was due; a mail given up is listed for 30 days', () => {
+    const w = unsentSince(new Date('2026-12-17T10:00:00.000Z'))
+    expect(w.dueBefore.toISOString()).toBe('2026-12-17T09:50:00.000Z')
+    expect(w.givenUpAfter.toISOString()).toBe('2026-11-17T10:00:00.000Z')
+  })
+  it('TC-NTF-04 every kind of mail says what to do; an urgent one says to contact the person now; notices that may be about security say so', () => {
+    expect(Object.keys(UNSENT_WORDS).sort()).toEqual([...AUDIENCE_KINDS].sort())
+    expect(UNSENT_WORDS.urgent.advice).toMatch(/another way now.*about to send money.*send nothing until they, or a reviewer with them, have read/)
+    // it is listed while it is still being tried too
+    expect(UNSENT_WORDS.urgent.advice).not.toMatch(/cannot be sent again/)
+    expect(UNSENT_WORDS.invite.label).toMatch(/reminder/)
+    for (const k of ['address', 'account'] as const) expect(UNSENT_WORDS[k].advice).toMatch(/security notice.*reach them another way/)
+    expect(UNSENT_WORDS.address.advice).toMatch(/^If the app gives up on it, .*starts that step again/)
+    for (const k of ['invite', 'message'] as const) expect(UNSENT_WORDS[k].advice).toMatch(/^Tell the lead/)
+    for (const k of ['lead', 'reminder', 'account'] as const) expect(UNSENT_WORDS[k].advice).toMatch(/signing in/)
+  })
+  it('TC-NTF-04 error codes in plain words: encryption, certificate, sign-in, address; an unknown code claims nothing', () => {
+    expect(mailErrorWords('ETLS')).toMatch(/does not offer STARTTLS/)
+    expect(mailErrorWords('ESOCKET')).toMatch(/port and the "secure" setting.*certificate is trusted/)
+    expect(mailErrorWords('ECONNECTION')).toMatch(/could not connect.*or the server ended the connection/)
+    expect(mailErrorWords('ETIMEDOUT')).toMatch(/too long to connect or to answer/)
+    expect(mailErrorWords('EDNS')).toMatch(/name was not found/)
+    expect(mailErrorWords('EAUTH')).toMatch(/user or the password/)
+    expect(mailErrorWords('EENVELOPE')).toMatch(/sender or this address/)
+    expect(mailErrorWords('EUNREADABLE')).toMatch(/master keys/)
+    expect(mailErrorWords('unknown')).toBe('No more is known than this code.')
   })
 })
 

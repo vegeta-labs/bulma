@@ -9,4 +9,5 @@ e2e-report.json
 test-results
 .git
 config/local
+deploy/compose.local.yml
 *.dump

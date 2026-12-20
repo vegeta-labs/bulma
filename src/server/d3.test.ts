@@ -341,6 +341,9 @@ const d5 = {} as {
   payout: (deal: string, amount: string, who?: Client, b?: object) => Promise<Reply>
   returnedIt: (deal: string) => Promise<Reply>
   returnOne: (deal: string, payout: string, amount: string, who?: Client, b?: object) => Promise<Reply>
+  prepareNow: (deal: string) => Promise<Reply>
+  wireOf: (deal: string) => Promise<string>
+  acceptIt: (deal: string) => Promise<Reply>
 }
 
 beforeAll(async () => {
@@ -2997,7 +3000,7 @@ describe('D4 durable mail queue (R23, R-NTF-02)', () => {
     await drain(w)
     expect(w.sent.some((m) => m.subject === 'Good')).toBe(true)
     expect((await row(good)).status).toBe('sent')
-    expect(await row(bad)).toMatchObject({ status: 'queued', attempts: 1, last_error: 'ERR_CRYPTO_INVALID_AUTH_TAG' })
+    expect(await row(bad)).toMatchObject({ status: 'queued', attempts: 1, last_error: 'EUNREADABLE' })
   })
 })
 
@@ -6459,12 +6462,45 @@ describe('D5 entering closing: decisions, allocated T, exclusions (R-CLS-01, R-C
       expect(m.length, who.email).toBe(urgentBefore + 1)
       expect(m.at(-1)!.body).toMatch(/no longer holds\. Do not pay the company/)
     }
-    expect((await giveBank(b.deal, { holder: 'SEEDLING LTD', account_fields: { iban: 'GB00TEST00000000000000' } })).statusCode).toBe(200)
+    // TC-NTF-04: queued as the urgent notice R-CLS-06 asks for, so a failure comes first on the admin's list
+    const kinds = (await t.owner.query<{ audience: string }>('SELECT DISTINCT audience FROM notification_outbox WHERE subject = $1', [VOIDED_URGENT])).rows
+    expect(kinds).toEqual([{ audience: 'urgent' }])
+    // a signer whose account was disabled since may still hold the sheet: told too
+    await t.owner.query('UPDATE user_account SET disabled_at = now() WHERE id = $1', [reviewer2.id])
+    const told = () => count('SELECT count(*) AS n FROM notification_outbox WHERE subject = $1 AND user_id = $2', [VOIDED_URGENT, reviewer2.id])
+    const toldBefore = await told()
+    // the same once the instance has switched: this sheet was prepared after that
+    await t.owner.query(
+      "UPDATE instance_profile SET mode = 'real', real_since = (SELECT prepared_at - interval '1 second' FROM release_sheet WHERE id = $2), regulatory_status = 'authorised_firm', accountable_person = 'A Person', accountable_confirmed_on = '2026-11-10', approved_by = $1",
+      [admin.id, b.sheet],
+    )
+    try {
+      expect((await giveBank(b.deal, { holder: 'SEEDLING LTD', account_fields: { iban: 'GB00TEST00000000000000' } })).statusCode).toBe(200)
+    } finally {
+      await t.owner.query("UPDATE instance_profile SET mode = 'sandbox', real_since = NULL, regulatory_status = NULL, accountable_person = NULL, accountable_confirmed_on = NULL, approved_by = NULL")
+    }
+    const sent = (await t.owner.query<{ mode: string; audience: string; user_id: string }>('SELECT mode, audience, user_id FROM notification_outbox WHERE subject = $1 AND deal_id = $2', [VOIDED_URGENT, b.deal])).rows
+    expect(sent.map((m) => m.user_id).sort()).toEqual([reviewer.id, reviewer2.id].sort())
+    expect(sent.every((m) => m.mode === 'real' && m.audience === 'urgent')).toBe(true)
     expect((await sheetRow(b.sheet)).void_reason).toBe('The lead gave a new bank account for the company.')
+    expect(await told()).toBe(toldBefore + 1)
+    await t.owner.query('UPDATE user_account SET disabled_at = NULL WHERE id = $1', [reviewer2.id])
     expect((await sheetView(b.deal)).prepare_refusal).toMatch(/bank account must be checked/)
     // a compliance hold on the deal: voided; nothing new while it is in force
     const c = await approvedSheet()
-    expect((await inject('POST', '/api/holds', reviewer, { level: 'deal', target_id: c.deal, reason: 'Checking the company.' })).statusCode).toBe(200)
+    // R-OP-01: a sheet prepared before the switch to the real mode is voided like any other, and its signers get no mail about it
+    // in the real mode, switched after the sheet was prepared and before it is voided: only the time it was prepared keeps it quiet
+    const urgentMail = () => count('SELECT count(*) AS n FROM notification_outbox WHERE subject = $1 AND deal_id = $2', [VOIDED_URGENT, c.deal])
+    await t.owner.query(
+      "UPDATE instance_profile SET mode = 'real', real_since = clock_timestamp(), regulatory_status = 'authorised_firm', accountable_person = 'A Person', accountable_confirmed_on = '2026-11-10', approved_by = $1",
+      [admin.id],
+    )
+    try {
+      expect((await inject('POST', '/api/holds', reviewer, { level: 'deal', target_id: c.deal, reason: 'Checking the company.' })).statusCode).toBe(200)
+    } finally {
+      await t.owner.query("UPDATE instance_profile SET mode = 'sandbox', real_since = NULL, regulatory_status = NULL, accountable_person = NULL, accountable_confirmed_on = NULL, approved_by = NULL")
+    }
+    expect(await urgentMail()).toBe(0)
     expect((await sheetRow(c.sheet)).void_reason).toBe('A compliance hold now covers the deal.')
     expect((await sheetView(c.deal)).prepare_refusal).toMatch(/compliance hold/)
     // a hold on the lead reaches each of their deals; a sheet only prepared tells its preparer, not urgently
@@ -6476,6 +6512,8 @@ describe('D5 entering closing: decisions, allocated T, exclusions (R-CLS-01, R-C
     expect((await inject('POST', '/api/holds', reviewer, { level: 'lead', target_id: lead.id, reason: 'Checking the lead.' })).statusCode).toBe(200)
     expect((await sheetRow(d.sheet)).void_reason).toBe('A compliance hold now covers the deal.')
     expect((await mailTo(reviewer.email)).filter((m) => m.subject === 'A release sheet you prepared was voided').length).toBe(quietBefore + prepared)
+    // TC-NTF-04: a sheet voided before anyone approved it is an ordinary notice
+    expect((await t.owner.query("SELECT DISTINCT audience FROM notification_outbox WHERE subject = 'A release sheet you prepared was voided'")).rows).toEqual([{ audience: 'account' }])
     expect(await count('SELECT count(*) AS n FROM release_sheet s JOIN deal d ON d.id = s.deal_id WHERE d.lead_user = $1 AND s.voided_at IS NULL', [lead.id])).toBe(0)
     // the holds end (another person), so the rest of the suite is not held; ending one does not bring the sheet back
     const holds = (await inject('GET', '/api/holds', reviewer)).json().holds as Array<{ id: string; target_id: string | null; released_at: string | null }>
@@ -7884,7 +7922,9 @@ describe('D5 entering closing: decisions, allocated T, exclusions (R-CLS-01, R-C
     const holds = (await inject('GET', '/api/holds', reviewer)).json().holds as Array<{ id: string; target_id: string | null; released_at: string | null }>
     for (const h of holds.filter((h) => !h.released_at && h.target_id === deal)) expect((await inject('POST', `/api/holds/${h.id}/release`, reviewer2, {})).statusCode).toBe(200)
   }
+  const prepareNow = async (deal: string) => prepareSheet(deal, seenOn(await sheetView(deal)))
   Object.assign(d5, { pricedClosing, confirmed, settledDeal, sendDocs, closeDeal, addTax, addAgreement, approvedSheet, payout, returnedIt, returnOne })
+  Object.assign(d5, { prepareNow, wireOf, acceptIt })
 
   it('TC-ADM-06 closing progress to the end; closed only with the documents out and the list ticked; after the payout the lead sees received, final fees, final investment and carry per investor; no more invitations; the signed agreement in the files area for the lead and the investors only', async () => {
     // before the payout: no view after closing, no agreement
@@ -11823,6 +11863,58 @@ describe('D4 retention: the person, the deal and the transaction clocks (R-KYC-0
         ['receipt', 'reverse_reason'],
       ])
         await expect(tx(t.maintenance, (c) => c.query(`SELECT ${col} FROM ${table} LIMIT 1`)), `${table}.${col}`).rejects.toThrow(/permission denied/)
+    } finally {
+      await years(10)
+    }
+  })
+
+  it('TC-KYC-07 a release sheet no payout names goes with the payouts that settled its deal, and then the company’s account it shows; while the deal is closing both stay', async () => {
+    // the money came back on the first payout, so its sheet is voided; the next sheet is prepared and never approved
+    const again = async () => {
+      const x = await d5.approvedSheet(['1000000'])
+      expect((await d5.payout(x.deal, '1')).json()).toMatchObject({ state: 'closing' })
+      expect((await d5.returnedIt(x.deal)).statusCode).toBe(200)
+      const p = await d5.prepareNow(x.deal)
+      expect(p.statusCode, p.body).toBe(200)
+      return { deal: x.deal, sheet: p.json().id as string }
+    }
+    const [settled, held, closing, closed] = [await again(), await again(), await again(), await again()]
+    for (const x of [settled, held, closed]) {
+      expect((await d5.payout(x.deal, await d5.wireOf(x.deal))).json()).toMatchObject({ state: 'closing' })
+      expect((await d5.acceptIt(x.deal)).json()).toMatchObject({ state: 'settled' })
+    }
+    expect((await d5.sendDocs(closed.deal)).statusCode).toBe(200)
+    const shut = await d5.closeDeal(closed.deal)
+    expect(shut.statusCode, shut.body).toBe(200)
+    expect(await one('SELECT state FROM deal WHERE id = $1', [closed.deal])).toEqual({ state: 'closed' })
+    await t.owner.query('UPDATE deal SET retention_hold = true WHERE id = $1', [held.deal])
+    const read = async (x: { deal: string; sheet: string }) => ({
+      sheet: await one('SELECT payee, account_fields, approved_by, voided_at, amount_minor::text AS amount, redacted_at IS NOT NULL AS blanked FROM release_sheet WHERE id = $1', [x.sheet]),
+      account: await one('SELECT holder, account_fields FROM investee_bank_account WHERE deal_id = $1', [x.deal]),
+      named: await count('SELECT count(*) AS n FROM disbursement WHERE release_sheet_id = $1', [x.sheet]),
+    })
+    const all = async () => Promise.all([settled, held, closing, closed].map(read))
+    const years = (n: number) => t.owner.query('UPDATE retention_config SET transaction_years = $1', [n])
+    const before = await all()
+    for (const b of before) expect(b).toMatchObject({ sheet: { payee: 'Seedling Ltd', approved_by: null, voided_at: null, blanked: false }, named: 0 })
+    try {
+      await years(1)
+      await run(new Date())
+      expect(await all()).toEqual(before)
+      await years(0)
+      await run(new Date())
+      const after = await all()
+      const GONE = { sort_code: 'Removed', account_number: 'Removed' }
+      for (const i of [0, 3])
+        expect(after[i]).toEqual({
+          sheet: { ...before[i]!.sheet, payee: 'Removed', account_fields: GONE, blanked: true },
+          account: { holder: 'Removed', account_fields: GONE },
+          named: 0,
+        })
+      // a legal hold keeps them; so does a deal still closing, where the sheet can still be approved and paid on
+      expect(after[1]).toEqual(before[1])
+      expect(after[2]).toEqual(before[2])
+      expect((await run(new Date())).transactionRows).toBe(0)
     } finally {
       await years(10)
     }

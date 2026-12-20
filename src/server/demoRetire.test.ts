@@ -375,6 +375,7 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
       regulatory_status: 'authorised_firm',
       accountable_person: 'Accountable Example',
       accountable_confirmed_on: '2026-11-01',
+      seen: { regulatory_status: null, accountable_person: null, accountable_confirmed_on: null },
     })
     expect(asked.statusCode).toBe(200)
     // R-DEMO-04 through the routes: while a run is being added (its mark and its lock, as a run in progress holds them) a new
@@ -388,6 +389,7 @@ describe('the demo deal at the switch to the real mode (R-DEMO-06)', () => {
         regulatory_status: 'authorised_firm',
         accountable_person: 'Accountable Example',
         accountable_confirmed_on: '2026-11-01',
+        seen: { regulatory_status: null, accountable_person: null, accountable_confirmed_on: null },
       })
       expect(again.statusCode).toBe(409)
       expect(again.body).toContain('A demo deal is being added.')

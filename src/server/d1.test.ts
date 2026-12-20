@@ -2336,7 +2336,7 @@ describe('eligibility', () => {
     const lh = await sign('left.open@example.test', false)
     await inject('POST', '/api/eligibility/statement', lh, { answers: NET, signed_name: 'Left Open' })
     expect((await inject('POST', '/api/eligibility/assessment/start', lh)).statusCode).toBe(200)
-    const asked = await inject('POST', '/api/requests/mode-switch', a, { regulatory_status: 'authorised_firm', accountable_person: 'P', accountable_confirmed_on: '2026-01-01' })
+    const asked = await inject('POST', '/api/requests/mode-switch', a, { regulatory_status: 'authorised_firm', accountable_person: 'P', accountable_confirmed_on: '2026-01-01', seen: { regulatory_status: null, accountable_person: null, accountable_confirmed_on: null } })
     expect(asked.statusCode).toBe(200)
     expect((await inject('POST', `/api/requests/${asked.json().id}/approve`, b)).statusCode).toBe(200)
     // that person: signed out, address to prove again, and an old link dead

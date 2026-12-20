@@ -7,7 +7,7 @@ import type { Mode } from '../lib/instance.ts'
 import { activeHold } from '../lib/gate.ts'
 import { launchContentApproved } from '../lib/dealState.ts'
 import { pickContent } from '../lib/mailContent.ts'
-import { decideSend, nextAttemptAt, type Audience, type SendFacts } from '../lib/outbox.ts'
+import { decideSend, mailErrorWords, nextAttemptAt, SECURITY_SUBJECTS, UNREADABLE, UNSENT_SHOWN, UNSENT_WORDS, unsentSince, type Audience, type SendFacts, type UnsentMail } from '../lib/outbox.ts'
 import { appendAudit } from '../store/audit.ts'
 import type { Keyring } from '../store/crypto.ts'
 import { tx, type Db, type Tx } from '../store/db.ts'
@@ -49,6 +49,51 @@ interface Sealed {
 
 
 export const modeOf = async (c: Q) => (await c.query<{ mode: Mode }>('SELECT mode FROM instance_profile WHERE id = 1')).rows[0]!.mode
+
+/**
+ * R-NTF-02: what the real mode's queue could not send: still being tried after a failure, or given up in the last 30 days, and an
+ * urgent notice that has waited untried (a server that hangs holds up the whole queue). Never
+ * the subject, the body, a link or the deal. Urgent notices first, then notices that someone's way of
+ * signing in was changed, then other mail to accounts: anyone can queue mail to any address by registering, and that must not push these off the list.
+ */
+export async function unsentMail(c: Q, now: Date, setUp: boolean): Promise<UnsentMail> {
+  const { dueBefore, givenUpAfter } = unsentSince(now)
+  const waiting = (
+    await c.query<{ n: number; since: Date | null }>(
+      "SELECT count(*)::int AS n, min(created_at) AS since FROM notification_outbox WHERE mode = 'real' AND status = 'queued' AND attempts = 0 AND next_attempt_at <= $1::timestamptz",
+      [dueBefore.toISOString()],
+    )
+  ).rows[0]!
+  // the address it really goes to: the current one for a person with an account (decideSend)
+  const rows = (
+    await c.query<{ id: string; to: string | null; audience: Audience['kind']; status: string; attempts: number; last_error: string | null; next_attempt_at: Date; created_at: Date; total: number }>(
+      `SELECT o.id, CASE WHEN o.audience IN ('address', 'invite') THEN o.to_address WHEN u.anonymised_at IS NULL THEN u.email END AS to,
+              o.audience, o.status, o.attempts, o.last_error, o.next_attempt_at, o.created_at, (count(*) OVER ())::int AS total
+         FROM notification_outbox o LEFT JOIN user_account u ON u.id = o.user_id
+        WHERE o.mode = 'real' AND ((o.status = 'queued' AND o.attempts > 0) OR (o.status = 'failed' AND o.finished_at > $1::timestamptz)
+               OR (o.status = 'queued' AND o.audience = 'urgent' AND o.next_attempt_at <= $3::timestamptz))
+        ORDER BY (o.audience = 'urgent') DESC, (o.subject = ANY($4::text[])) DESC, (o.user_id IS NULL) ASC, (o.status = 'failed') DESC, o.created_at DESC, o.id LIMIT $2`,
+      [givenUpAfter.toISOString(), UNSENT_SHOWN, dueBefore.toISOString(), Object.values(SECURITY_SUBJECTS)],
+    )
+  ).rows
+  return {
+    set_up: setUp,
+    waiting: { count: waiting.n, since: waiting.since?.toISOString() ?? null },
+    total: rows[0]?.total ?? 0,
+    mail: rows.map((r) => ({
+      id: r.id,
+      to: r.to,
+      ...UNSENT_WORDS[r.audience],
+      urgent: r.audience === 'urgent',
+      attempts: r.attempts,
+      error: r.last_error,
+      error_words: r.last_error && mailErrorWords(r.last_error),
+      overdue: r.status === 'queued' && r.next_attempt_at <= now,
+      next_attempt_at: r.status === 'queued' ? r.next_attempt_at.toISOString() : null,
+      queued_at: r.created_at.toISOString(),
+    })),
+  }
+}
 
 /** Writes the mail in the caller's transaction; it goes out only if that transaction commits. */
 export async function enqueue(c: Q, k: Keyring, now: Date, m: QueuedMail): Promise<string> {
@@ -207,7 +252,16 @@ const errorCode = (e: unknown) => {
   return typeof code === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? code : 'unknown'
 }
 
-/** A failed attempt: tried again later, or after the last try ended and put on the operator's list (R28 (8)). */
+/** The wrong keys give no code of their own, or a different one each time: after a bad restore an admin needs to read which it is. */
+function unseal(k: Keyring, r: Row): Sealed {
+  try {
+    return JSON.parse(k.decrypt(r.key_id, r.wrapped_key, r.body_sealed).toString('utf8')) as Sealed
+  } catch {
+    throw Object.assign(new Error('a waiting mail could not be opened'), { code: UNREADABLE })
+  }
+}
+
+/** A failed attempt: tried again later, or after the last try given up. Both show on an admin's Home (`unsentMail`, R28 (8)). */
 async function failAttempt(c: Q, k: Keyring, id: string, attempts: number, at: Date, e: unknown) {
   const next = nextAttemptAt(attempts, at)
   if (next) {
@@ -343,7 +397,7 @@ async function tryOne(o: OutboxDeps, pick: (r: { id: string; attempts: number })
         await appendAudit(c, o.k, { actor: 'system', action: 'mail.cancelled', entity: r.id, detail: { reason: decision.reason } })
         return true
       }
-      const sealed = JSON.parse(o.k.decrypt(r.key_id, r.wrapped_key, r.body_sealed).toString('utf8')) as Sealed
+      const sealed = unseal(o.k, r)
       const m = await choose(o, c, r, f.modeNow, sealed, f)
       const replyTo = r.message_id ? await authorAddress(c, r.message_id) : null
       const attempts = r.attempts + 1

@@ -10,7 +10,6 @@ name: bulma
 
 x-app: &app
   image: bulma-deal-room:${BULMA_VERSION:-local}
-  build: .
   user: '${BULMA_UID:-10001}:${BULMA_GID:-10001}'
   read_only: true
   tmpfs: [/tmp]
@@ -52,6 +51,8 @@ services:
 
   app:
     <<: *app
+    # built here only: three services building one image name at the same time can fail with "already exists"
+    build: .
     command: [serve]
     environment:
       <<: *env
@@ -75,7 +76,7 @@ services:
     secrets: [app_db_password, master_keys, hmac_key, initial_admin_password]
     depends_on:
       migrate: { condition: service_completed_successfully }
-    ports: ['127.0.0.1:8080:8080']
+    ports: ['127.0.0.1:${BULMA_PORT:-8080}:8080']
     restart: unless-stopped
     healthcheck:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:8080/api/health').then((r)=>process.exit(r.ok?0:1),()=>process.exit(1))"]

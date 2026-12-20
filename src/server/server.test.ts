@@ -16,7 +16,7 @@ import { ensureInstance, insertPack, packSha256, readBuiltInPacks } from '../sto
 import { migrate } from '../store/migrate.ts'
 import { createTestDb, PASSWORDS, TEST_URL, type TestDb } from '../store/testdb.ts'
 import { bootstrapAdmin, createUser, grantRole } from './auth.ts'
-import { packChanges } from './requests.ts'
+import { packChanges, PROFILE_MOVED, PROFILE_NOT_SEEN } from './requests.ts'
 import { ACCOUNTABLE_LABEL, buildServer, CSP, PACK_FORMAT_PASSED, parseTrustProxy, SANDBOX_BANNER, SWITCH_WARNING } from './app.ts'
 
 let t: TestDb
@@ -94,6 +94,11 @@ const fullPack = (key: string): RegimePack => {
 }
 
 const SWITCH = { regulatory_status: 'authorised_firm', accountable_person: 'Accountable Example', accountable_confirmed_on: '2026-11-01' }
+/** A request for the profile or the switch, from a page filled in with what is stored now (R-OP-02). */
+const ask = async (url: string, who: Client, body: object) => {
+  const seen = (await t.owner.query('SELECT regulatory_status, accountable_person, accountable_confirmed_on FROM instance_profile WHERE id = 1')).rows[0]
+  return call('POST', url, who, { ...body, seen })
+}
 const auditCount = async (action: string) => Number((await t.owner.query<{ n: string }>('SELECT count(*) AS n FROM audit WHERE action LIKE $1', [`${action}%`])).rows[0]!.n)
 
 let first: Client
@@ -448,7 +453,7 @@ describe('switching to the real mode', () => {
   })
   it('TC-OP-02 refused and every gap listed; TC-OP-03 the refusal is audited', async () => {
     const before = await auditCount('instance.switch_refused')
-    const r = await call('POST', '/api/requests/mode-switch', first, SWITCH)
+    const r = await ask('/api/requests/mode-switch', first, SWITCH)
     expect(r.statusCode).toBe(409)
     const got = r.json().blockers.map((b: { code: string }) => b.code)
     expect(got).toEqual(expect.arrayContaining(['placeholder_texts', 'approver', 'separation']))
@@ -456,9 +461,9 @@ describe('switching to the real mode', () => {
     expect((await call('GET', '/api/instance', first)).json().mode).toBe('sandbox')
   })
   it('TC-OP-02 an appointed representative cannot switch but can be chosen in the sandbox', async () => {
-    const r = await call('POST', '/api/requests/mode-switch', first, { ...SWITCH, regulatory_status: 'appointed_representative' })
+    const r = await ask('/api/requests/mode-switch', first, { ...SWITCH, regulatory_status: 'appointed_representative' })
     expect(r.json().blockers.map((b: { code: string }) => b.code)).toContain('appointed_representative')
-    const req = await call('POST', '/api/requests/profile', first, { ...SWITCH, regulatory_status: 'appointed_representative' })
+    const req = await ask('/api/requests/profile', first, { ...SWITCH, regulatory_status: 'appointed_representative' })
     expect(req.statusCode).toBe(200)
     expect((await call('POST', `/api/requests/${req.json().id}/approve`, first)).statusCode).toBe(200)
     expect((await call('GET', '/api/instance', first)).json().regulatory_status).toBe('appointed_representative')
@@ -513,13 +518,55 @@ describe('switching to the real mode', () => {
     expect((await call('POST', '/api/requests/pack-activate', first, { pack_id: packId })).statusCode).toBe(409)
   })
   it('TC-OP-02 a stale request is refused: it was asked of an instance that has since changed', async () => {
-    const older = (await call('POST', '/api/requests/profile', first, { ...SWITCH, accountable_person: 'Older Answer' })).json().id
-    const newer = (await call('POST', '/api/requests/profile', first, { ...SWITCH, accountable_person: 'Newer Answer' })).json().id
+    const older = (await ask('/api/requests/profile', first, { ...SWITCH, accountable_person: 'Older Answer' })).json().id
+    const newer = (await ask('/api/requests/profile', first, { ...SWITCH, accountable_person: 'Newer Answer' })).json().id
     expect((await call('POST', `/api/requests/${newer}/approve`, second)).statusCode).toBe(200)
     const stale = await call('POST', `/api/requests/${older}/approve`, second)
     expect(stale.statusCode).toBe(409)
     expect(stale.json().error).toMatch(/changed after this was asked/)
     expect((await call('GET', '/api/instance', first)).json().accountable_person).toBe('Newer Answer')
+  })
+  it('TC-OP-08 a page opened before someone else changed the profile is refused, for the profile and the switch; a page from before an upgrade is asked to reload', async () => {
+    const stored = (await call('GET', '/api/instance', first)).json()
+    const now = { regulatory_status: stored.regulatory_status, accountable_person: stored.accountable_person, accountable_confirmed_on: stored.accountable_confirmed_on }
+    expect(now.accountable_person).toBe('Newer Answer')
+    const asked = async () => Number((await t.owner.query<{ n: string }>('SELECT count(*) AS n FROM admin_request')).rows[0]!.n)
+    const before = await asked()
+    for (const url of ['/api/requests/profile', '/api/requests/mode-switch']) {
+      // the page of 0.4.0 sends no `seen`
+      const old = await call('POST', url, first, SWITCH)
+      expect([old.statusCode, old.json().error]).toEqual([409, PROFILE_NOT_SEEN])
+      for (const seen of [{ ...now, accountable_person: 'Older Answer' }, { ...now, regulatory_status: null }, { ...now, accountable_confirmed_on: '2026-10-31' }]) {
+        const r = await call('POST', url, first, { ...SWITCH, seen })
+        expect([r.statusCode, r.json().error]).toEqual([409, PROFILE_MOVED])
+      }
+      expect((await call('POST', url, first, { ...SWITCH, seen: { ...now, extra: 1 } })).statusCode).toBe(400)
+    }
+    expect(PROFILE_NOT_SEEN).toMatch(/Reload it/)
+    expect(await asked()).toBe(before)
+    // spaces around what it showed are no difference; what is kept is the answer alone, in the format approval reads back
+    const ok = await call('POST', '/api/requests/profile', first, { ...SWITCH, seen: { ...now, accountable_person: ' Newer Answer ' } })
+    expect(ok.statusCode).toBe(200)
+    const payload = (await t.owner.query<{ payload: object }>('SELECT payload FROM admin_request WHERE id = $1', [ok.json().id])).rows[0]!.payload
+    expect(Object.keys(payload).sort()).toEqual(['accountable_confirmed_on', 'accountable_person', 'base', 'regulatory_status'])
+    expect((await call('POST', `/api/requests/${ok.json().id}/reject`, second)).statusCode).toBe(200)
+  })
+  it('TC-OP-08 another pack activated meanwhile does not refuse the page, and a request left by 0.4.0 can still be approved', async () => {
+    const i = (await call('GET', '/api/instance', first)).json()
+    const seen = { regulatory_status: i.regulatory_status, accountable_person: i.accountable_person, accountable_confirmed_on: i.accountable_confirmed_on }
+    // as activating a pack does: the profile row is touched, its three values are not
+    await t.owner.query('UPDATE instance_profile SET updated_at = clock_timestamp() WHERE id = 1')
+    const r = await call('POST', '/api/requests/profile', first, { ...SWITCH, seen })
+    expect(r.statusCode).toBe(200)
+    expect((await call('POST', `/api/requests/${r.json().id}/reject`, second)).statusCode).toBe(200)
+    const id = '7b0f5a52-1111-4000-8000-000000000041'
+    await t.owner.query(
+      `INSERT INTO admin_request (id, kind, payload, requested_by)
+       SELECT $1, 'profile_change', jsonb_build_object('regulatory_status', 'authorised_firm', 'accountable_person', 'Left By 0.4.0', 'accountable_confirmed_on', '2026-11-01', 'base', updated_at::text), $2 FROM instance_profile`,
+      [id, first.id],
+    )
+    expect((await call('POST', `/api/requests/${id}/approve`, second)).statusCode).toBe(200)
+    expect((await call('GET', '/api/instance', first)).json().accountable_person).toBe('Left By 0.4.0')
   })
   it('TC-OP-02 a pack flipping its placeholder flag with the shipped words still in it cannot reach the real mode', async () => {
     const p = readBuiltInPacks().find((x) => x.key === 'uk-fpo-template')!
@@ -527,7 +574,7 @@ describe('switching to the real mode', () => {
     const id = (await call('POST', '/api/packs', first, sly)).json().id
     const asked = (await call('POST', '/api/requests/pack-activate', first, { pack_id: id })).json().id
     expect((await call('POST', `/api/requests/${asked}/approve`, second)).statusCode).toBe(200)
-    const r = await call('POST', '/api/requests/mode-switch', first, SWITCH)
+    const r = await ask('/api/requests/mode-switch', first, SWITCH)
     expect(r.json().blockers.map((b: { code: string }) => b.code)).toContain('placeholder_texts')
     const back = (await call('GET', '/api/packs', first)).json().packs.find((x: { key: string }) => x.key === 'operator-pack').id
     const undo = (await call('POST', '/api/requests/pack-activate', first, { pack_id: back })).json().id
@@ -582,7 +629,7 @@ describe('switching to the real mode', () => {
   it('TC-OP-02 the same person cannot be two of the three', async () => {
     const both = await person('both@example.test', ['admin', 'reviewer'])
     await call('DELETE', `/api/users/${first.id}/roles/admin`, second)
-    const r = await call('POST', '/api/requests/mode-switch', second, SWITCH)
+    const r = await ask('/api/requests/mode-switch', second, SWITCH)
     expect(r.json().blockers.map((b: { code: string }) => b.code)).toContain('separation')
     await call('PUT', `/api/users/${first.id}/roles/admin`, second)
     await call('DELETE', `/api/users/${both.id}/roles/reviewer`, second)
@@ -591,7 +638,7 @@ describe('switching to the real mode', () => {
   it('TC-OP-02 / TC-OP-03 with everything in place: asked once, second admin approves, audited, details stored', async () => {
     reviewer = await person('reviewer@example.test', ['reviewer'])
     expect((await call('GET', '/api/instance', first)).json().blockers).toEqual([])
-    const asked = await call('POST', '/api/requests/mode-switch', first, SWITCH)
+    const asked = await ask('/api/requests/mode-switch', first, SWITCH)
     expect(asked.statusCode).toBe(200)
     const id = asked.json().id
     // the approver sees the account, holder and capacity before approving
@@ -625,11 +672,13 @@ describe('switching to the real mode', () => {
     expect((await call('GET', '/api/sandbox/payment-instruction/GBP', first)).statusCode).toBe(404)
   })
   it('TC-OP-02 in the real mode: no way back in through self-approval, a profile that breaks the rules, or a placeholder pack', async () => {
-    expect((await call('POST', '/api/requests/mode-switch', first, SWITCH)).statusCode).toBe(409)
-    const ar = await call('POST', '/api/requests/profile', first, { ...SWITCH, regulatory_status: 'appointed_representative' })
+    expect((await ask('/api/requests/mode-switch', first, SWITCH)).statusCode).toBe(409)
+    // TC-OP-08: the old-page check holds in the real mode too
+    expect((await call('POST', '/api/requests/profile', first, { ...SWITCH, seen: { ...SWITCH, accountable_person: 'Older Answer' } })).json().error).toBe(PROFILE_MOVED)
+    const ar = await ask('/api/requests/profile', first, { ...SWITCH, regulatory_status: 'appointed_representative' })
     expect(ar.statusCode).toBe(409)
-    expect((await call('POST', '/api/requests/profile', first, { ...SWITCH, accountable_person: ' ' })).statusCode).toBe(409)
-    const ok = await call('POST', '/api/requests/profile', first, { ...SWITCH, regulatory_status: 'unauthorised_relying_on_exemption' })
+    expect((await ask('/api/requests/profile', first, { ...SWITCH, accountable_person: ' ' })).statusCode).toBe(409)
+    const ok = await ask('/api/requests/profile', first, { ...SWITCH, regulatory_status: 'unauthorised_relying_on_exemption' })
     expect(ok.statusCode).toBe(200)
     expect((await call('POST', `/api/requests/${ok.json().id}/approve`, first)).statusCode).toBe(409)
     expect((await call('POST', `/api/requests/${ok.json().id}/approve`, second)).statusCode).toBe(200)
@@ -737,7 +786,7 @@ describe('switching to the real mode', () => {
     const results = await Promise.all([1, 2, 3].map(() => call('POST', `/api/requests/${g.json().requestId}/approve`, second)))
     expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409, 409])
     const client = await signIn('gone@example.test', PW)
-    const asked = await call('POST', '/api/requests/profile', client, SWITCH)
+    const asked = await ask('/api/requests/profile', client, SWITCH)
     expect(asked.statusCode).toBe(200)
     const out = await call('DELETE', `/api/users/${gone.id}/roles/admin`, first)
     await call('POST', `/api/requests/${out.json().requestId}/approve`, second)
@@ -749,7 +798,7 @@ describe('switching to the real mode', () => {
     expect((await app.inject({ method: 'POST', url: '/api/login', payload: { email: 'gone@example.test', password: PW }, remoteAddress: '10.7.0.1' })).statusCode).toBe(401)
   })
   it('TC-OP-02 a request cannot be rewritten by the application role, and what was asked is fixed in the audit chain', async () => {
-    const asked = (await call('POST', '/api/requests/profile', first, { ...SWITCH, accountable_person: 'Fixed Answer' })).json().id
+    const asked = (await ask('/api/requests/profile', first, { ...SWITCH, accountable_person: 'Fixed Answer' })).json().id
     await expect(t.app.query("UPDATE admin_request SET payload = '{}' WHERE id = $1", [asked])).rejects.toThrow(/cannot be rewritten/)
     await expect(t.app.query('UPDATE admin_request SET requested_by = $2 WHERE id = $1', [asked, second.id])).rejects.toThrow(/cannot be rewritten/)
     expect((await call('POST', `/api/requests/${asked}/approve`, second)).statusCode).toBe(200)

@@ -105,3 +105,22 @@ export function sandboxPaymentInstruction(currency: 'GBP' | 'USD' | 'EUR') {
     holder_capacity: 'Fictional example, not a real account. Do not send money.',
   }
 }
+
+/** The operator profile as typed or as stored. */
+export interface OperatorProfile {
+  regulatory_status: string | null
+  accountable_person: string | null
+  accountable_confirmed_on: string | null
+}
+const PROFILE_FIELDS = ['regulatory_status', 'accountable_person', 'accountable_confirmed_on'] as const
+/** Spaces around a value and an empty one are not a difference: the server stores it trimmed. */
+const plain = (v: string | null) => v?.trim() || null
+export const sameProfileValue = (a: string | null, b: string | null) => plain(a) === plain(b)
+
+/** R-OP-02: whether the profile the page was filled from is still the stored one. */
+export const sameProfile = (a: OperatorProfile, b: OperatorProfile) => PROFILE_FIELDS.every((f) => sameProfileValue(a[f], b[f]))
+
+/** R-OP-02, the form when the page loads the stored value again: a field nobody edited takes it, an edited one is kept,
+ * and one that already says what is stored keeps what was typed, spaces and all (the admin may be mid-word). */
+export const refilled = (typed: string, before: string | null, stored: string | null) =>
+  sameProfileValue(typed, stored) ? typed : sameProfileValue(typed, before) ? (stored ?? '') : typed

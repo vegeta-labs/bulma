@@ -6,9 +6,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { z } from 'zod'
 import {
-  approvalRefusal, isSingleAdminException, roleChangeRefusal, switchBlockers,
+  approvalRefusal, isSingleAdminException, roleChangeRefusal, sameProfile, switchBlockers,
   type Blocker, type InstanceRole, type Mode, type RegulatoryStatus, type SwitchFacts,
 } from '../lib/instance.ts'
+import { SECURITY_SUBJECTS } from '../lib/outbox.ts'
 import { hasDefaultWording, invariantViolations, placeholderTexts, type RegimePack } from '../lib/regimePack.ts'
 import { appendAudit } from '../store/audit.ts'
 import type { Keyring } from '../store/crypto.ts'
@@ -118,6 +119,18 @@ const profileSchema = z.strictObject({
   accountable_confirmed_on: z.iso.date().refine((d) => d >= '1900-01-01').nullable(),
 })
 
+// what the page showed when it was filled in; kept apart from profileSchema, which also reads back requests already stored
+const profileAsk = profileSchema.extend({ seen: profileSchema.optional() })
+
+export const PROFILE_NOT_SEEN = 'This page was opened before an upgrade. Reload it, check the operator profile, and send it again.'
+export const PROFILE_MOVED = 'The operator profile changed after this page was opened. Compare your answers with what is saved now, then send again.'
+
+/** R-OP-02: an old page must not quietly put back what someone else has changed since. */
+function assertProfileSeen(row: InstanceRow, seen: SwitchInput | undefined): void {
+  if (!seen) throw new Refused(PROFILE_NOT_SEEN)
+  if (!sameProfile(seen, row)) throw new Refused(PROFILE_MOVED)
+}
+
 function realProfileRefusal(input: SwitchInput): Refused | null {
   const blockers = switchBlockers({
     regulatoryStatus: input.regulatory_status,
@@ -216,11 +229,12 @@ async function insertRequest(c: Tx, k: Keyring, kind: RequestKind, payload: obje
 export async function requestModeSwitch(x: Ctx, who: Who, raw: unknown): Promise<string> {
   const by = who.id
   await recoverDemoRun(x.db, x.k, x.dropFiles)
-  const input = profileSchema.parse(raw)
+  const { seen, ...input } = profileAsk.parse(raw)
   return tx(x.db, async (c) => {
     const row = await lockInstance(c)
     await assertAdmin(c, who)
     if (row.mode === 'real') throw new Refused('The instance is already in the real mode.')
+    assertProfileSeen(row, seen)
     const { facts, payment } = await factsFor(c, row.active_pack_id, input, x.paymentFile)
     const blockers = switchBlockers(facts)
     if (blockers.length) throw new Refused('The switch cannot be requested yet.', blockers)
@@ -236,10 +250,11 @@ export async function requestModeSwitch(x: Ctx, who: Who, raw: unknown): Promise
 
 export async function requestProfileChange(x: Ctx, who: Who, raw: unknown): Promise<string> {
   const by = who.id
-  const input = profileSchema.parse(raw)
+  const { seen, ...input } = profileAsk.parse(raw)
   return tx(x.db, async (c) => {
     const row = await lockInstance(c)
     await assertAdmin(c, who)
+    assertProfileSeen(row, seen)
     if (row.mode === 'real') {
       const refusal = realProfileRefusal(input)
       if (refusal) throw refusal
@@ -731,7 +746,7 @@ async function apply(c: Tx, x: Ctx, req: RequestRow, row: InstanceRow, by: strin
     const tell: QueuedMail = {
       audience: { kind: 'account', userId: r.rows[0].id },
       to: r.rows[0].email,
-      subject: 'Your two-step sign-in was reset',
+      subject: SECURITY_SUBJECTS.mfa_reset,
       body: 'An administrator cleared two-step sign-in on your account and ended your sessions. Set it up again after you sign in. If you did not ask for this, tell your operator at once.',
     }
     return { mails: [tell] }

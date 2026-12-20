@@ -16,8 +16,9 @@ These are read by `docker-compose.yml`, not by the server.
 | Setting | Default | What it does |
 |---|---|---|
 | `BULMA_UID`, `BULMA_GID` | `10001` | The user and group the containers run as. Set them to your own (`id -u`, `id -g`), so the app can read the secret files that only you can read. |
+| `BULMA_PORT` | `8080` | The port on `127.0.0.1` where the app is published. The server inside the container always uses 8080. |
 | `BULMA_VERSION` | `local` | The tag of the image `bulma-deal-room` that the services use. |
-| `COMPOSE_FILE` | `docker-compose.yml` | Docker Compose's own setting. Set it to `docker-compose.yml:deploy/compose.real.yml` to add the real-mode extras: see [the payment instructions file](real-mode.md#the-payment-instructions-file). |
+| `COMPOSE_FILE` | `docker-compose.yml` | Docker Compose's own setting. Set it to `docker-compose.yml:deploy/compose.real.yml` to add the real-mode extras, and add `:deploy/compose.local.yml` for [your own entries](real-mode.md#your-own-compose-file). Every file listed must exist, or every command fails. |
 
 ## Database
 
@@ -49,7 +50,7 @@ These are read by `docker-compose.yml`, not by the server.
 | `INSECURE_COOKIES` | not set | no | both | `1` lets the session cookie work over plain `http://`. Only for a trial on your own machine. |
 | `TRUST_PROXY` | not set | behind a proxy | both | The address or CIDR of your HTTPS proxy, several separated by commas, for example `172.30.0.1`. The app then takes the visitor's address from the proxy. Host names are refused. If it is not set and `INSECURE_COOKIES` is not `1`, the app warns at start. |
 | `PUBLIC_URL` | not set | in the real mode | real | The address people reach the app on. Links in mail are built from it. The real mode does not start without it. |
-| `PORT` | `8080` | no | both | The port the server listens on. Compose does not pass it, and its health check and published port expect 8080. |
+| `PORT` | `8080` | no | both | The port the server listens on. Compose does not pass it, and its health check and published port expect 8080. To use another port on the host, set `BULMA_PORT`. |
 | `WEB_ROOT` | `dist/web` | no | both | The folder of the built web app. |
 | `BULMA_DEMO_DEAL` | not set | no | sandbox | `1` adds the demo deal when the app starts, the same as **Add demo deal** on the admin's **Home**. Added only once; in the real mode it is ignored and the log says why. Compose does not pass it. |
 | `BULMA_DEMO_SIGN_INS_FILE` | `bulma-demo-sign-ins.txt` | no | sandbox | Where `BULMA_DEMO_DEAL` writes the demo sign-ins, readable only by the user the app runs as. The log names the file, never a password. |
@@ -58,7 +59,7 @@ These are read by `docker-compose.yml`, not by the server.
 
 ## Outside services (real mode)
 
-The server connects to nothing else and has no telemetry; `npm run check:outbound` searches the source for network calls and outside hosts outside the adapters (see [Verification](verification.md#source-checks)). Compose passes the paths of the files below but mounts none of them: mount each file as a secret for the `app` service, for instance in `deploy/compose.real.yml`. Compose does not pass `CLAMD_PORT`.
+The server connects to nothing else and has no telemetry; `npm run check:outbound` searches the source for network calls and outside hosts outside the adapters (see [Verification](verification.md#source-checks)). Compose passes the paths of the files below but mounts none of them: mount each file as a secret for the `app` service in [your own Compose file](real-mode.md#your-own-compose-file). Compose does not pass `CLAMD_PORT`.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -79,7 +80,17 @@ A regime pack holds the steps an investor goes through, the thresholds, the asse
 - **Give it its own name.** A `key` of the form `uk-...-template` is kept for shipped packs and refused. A key is lower-case letters, digits and `-`, starting with a letter. The `regime` is `uk-fpo` or `uk-cobs`, and a pack cannot change regime between versions.
 - **The real mode needs your own active pack** with no placeholder text left: see [What the real mode asks for](real-mode.md).
 
-Start from a copy of a shipped `pack.json`. The format is checked by `src/lib/regimePack.ts`.
+### Write your own pack
+
+1. Copy `packs/uk-fpo-template/pack.json` (or the COBS one) out of the project folder. Change `key` to your own name.
+2. Replace the `body` of every entry in `legal_texts`, and the `prompt` and `options` of every assessment question. `correct_option` counts from 0.
+3. **`is_placeholder`**: set it to `false` on each text and question you have replaced. While one is `true`, or still holds the shipped words "not legal text" or "placeholder option", the switch to the real mode lists it as missing.
+4. **`required_bold`**: the phrases that must appear in bold in that text, written `**like this**` in `body`. The two statements need at least one each. The template lists the word `PLACEHOLDER`, so replace it there with the phrases of your own wording, or the pack is refused with `lost the required bold phrase`.
+5. **`{...}`**: a slot the app fills in. Keep the ones the template has in the same text: `{steps}` and `{review_days}` in `preparation_overview`, `{ubo_percent}` in `party_guidance`, and in the COBS pack `{full_name}` in `personalised_warning` and `{cooling_off_hours}` in `cooling_off_note`.
+6. **`author_note`**: the authors' note about the template. It stays in your copy and is shown with the pack, so replace it with your own.
+7. **`version`** (the one at the top of the file, not a text's own): a stored version never changes. Raise the number every time you add the pack again, even to mend one word.
+
+The format is checked by `src/lib/regimePack.ts`.
 
 ## Commands
 

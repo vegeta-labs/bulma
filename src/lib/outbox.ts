@@ -78,7 +78,7 @@ export function decideSend(a: Audience, queuedTo: string, queuedMode: Mode, f: S
   }
 }
 
-/** R28 (8): five retries after the first attempt, the wait growing to at most 24 hours; then the mail goes to the operator's list. */
+/** R28 (8): five retries after the first attempt, the wait growing to at most 24 hours; then it is given up and an admin sees it on Home. */
 export const RETRY_MINUTES = [1, 10, 60, 6 * 60, 24 * 60] as const
 export const MAX_ATTEMPTS = 1 + RETRY_MINUTES.length
 
@@ -86,4 +86,83 @@ export const MAX_ATTEMPTS = 1 + RETRY_MINUTES.length
 export function nextAttemptAt(attempts: number, failedAt: Date): Date | null {
   if (attempts < 1 || attempts >= MAX_ATTEMPTS) return null
   return new Date(failedAt.getTime() + RETRY_MINUTES[attempts - 1]! * 60_000)
+}
+
+// ---------- R-NTF-02: mail that could not be sent, on an admin's Home ----------
+
+/** A mail not tried this long after it was due is waiting behind a server that does not answer (the queue sends one at a time). */
+export const BACKLOG_MINUTES = 10
+/** A mail given up is listed this long; its body is gone by then, so it cannot be sent again. */
+export const GIVEN_UP_DAYS = 30
+export const UNSENT_SHOWN = 50
+
+export const unsentSince = (now: Date) => ({
+  dueBefore: new Date(now.getTime() - BACKLOG_MINUTES * 60_000),
+  givenUpAfter: new Date(now.getTime() - GIVEN_UP_DAYS * 86_400_000),
+})
+
+/** What the admin is sent. Never the subject, the body, a link or the deal. */
+export interface UnsentMail {
+  /** Whether the operator set up a mail server at all. */
+  set_up: boolean
+  /** Due for a while and never tried. */
+  waiting: { count: number; since: string | null }
+  total: number
+  mail: Array<{ id: string; to: string | null; label: string; advice: string; urgent: boolean; attempts: number; error: string | null; error_words: string | null; overdue: boolean; next_attempt_at: string | null; queued_at: string }>
+}
+
+const MAYBE_SECURITY = 'It may also be a security notice: if this person’s email address or two-step sign-in changed recently, reach them another way.'
+
+/** Notices that someone's way of signing in was changed, known by their subject: right after the urgent ones on the admin's list. */
+export const SECURITY_SUBJECTS = { mfa_reset: 'Your two-step sign-in was reset', email_changed: 'Your email address was changed' } as const
+
+/** What kind of mail it is and what an admin can do about it: fixed words, so nothing from the mail itself is shown. */
+export const UNSENT_WORDS: Readonly<Record<AudienceKind, { label: string; advice: string }>> = {
+  urgent: {
+    label: 'Urgent notice about payment',
+    // also says that a pause has ended, and tells staff not to pay the company: so it never says that paying is fine
+    advice: 'Contact this person another way now; do not wait for another try. They may be about to send money on details that no longer hold. Ask them to send nothing until they, or a reviewer with them, have read in the app what each of their deals says now.',
+  },
+  address: {
+    label: 'Account link, or a notice to an address',
+    advice: `If the app gives up on it, the person, or whoever sent them the link, starts that step again. ${MAYBE_SECURITY}`,
+  },
+  account: { label: 'Notice to an account holder', advice: `Most of these can be seen after signing in. ${MAYBE_SECURITY}` },
+  invite: { label: 'Invitation to a deal, or a reminder of one', advice: 'Tell the lead who invited this person.' },
+  message: { label: 'Message from a lead', advice: 'Tell the lead who wrote to this person.' },
+  lead: { label: 'Notice to a lead', advice: 'The lead sees it after signing in.' },
+  reminder: { label: 'Reminder to an investor', advice: 'The investor sees what is still to do after signing in.' },
+}
+
+/** Our own code for a waiting mail that the keys do not open. */
+export const UNREADABLE = 'EUNREADABLE'
+
+/** The stored error code in plain words. A code not listed is shown on its own. */
+export function mailErrorWords(code: string): string {
+  switch (code) {
+    case UNREADABLE:
+      return 'The waiting mail could not be opened. Check that the master keys in `secrets` are the ones this database was used with.'
+    case 'ETLS':
+    case 'EREQUIRETLS':
+      return 'No encrypted connection: the mail server does not offer STARTTLS, or it failed. Mail is never sent unencrypted.'
+    case 'ESOCKET':
+      return 'No secure connection. Check that the server is up, the host, the port and the "secure" setting, and that its certificate is trusted.'
+    case 'ETIMEDOUT':
+      return 'The mail server took too long to connect or to answer. Check the host, the port and the firewall.'
+    case 'ECONNECTION':
+      return 'The app could not connect to the mail server, or the server ended the connection. Check the host, the port and the firewall.'
+    case 'EDNS':
+      return 'The mail server’s name was not found. Check the host.'
+    case 'EAUTH':
+    case 'ENOAUTH':
+      return 'The mail server refused the user or the password.'
+    case 'EENVELOPE':
+      return 'The mail server refused the sender or this address.'
+    case 'EMESSAGE':
+      return 'The mail server refused the mail.'
+    case 'EPROTOCOL':
+      return 'The mail server gave an answer the app did not expect. Check the port and the "secure" setting.'
+    default:
+      return 'No more is known than this code.'
+  }
 }

@@ -11,6 +11,7 @@ import {
 import { addYears, afterProviderDecision, allowedRequirement, BANK_DETAILS_NEEDED, BANK_PROOF, bankDetailsGiven, entityGaps, entityStatus, kycPassed, sameHolder, type EntityType, type KycFact, type Party } from '../lib/entity.ts'
 import type { Mode } from '../lib/instance.ts'
 import { GATES } from '../lib/gate.ts'
+import { SECURITY_SUBJECTS } from '../lib/outbox.ts'
 import { bpsToPercent, minorToPounds } from '../lib/pounds.ts'
 import { fillText, statementQuestionKeys, thresholds, type RegimePack, type StepKind } from '../lib/regimePack.ts'
 import { appendAudit } from '../store/audit.ts'
@@ -21,7 +22,7 @@ import { checkSecondFactor, clearPendingMfa, confirmMfa, createUser, passwordPro
 import { changeRetentionPeriods, Refused, reviewerTx, setRetentionHold, type Ctx } from './requests.ts'
 import { openHold } from './ledger.ts'
 import { endProposal, refreshRelationship, tellLeadsOfRoom } from './allocation.ts'
-import { mailQueue, type MailQueue, type OutboxDeps } from './outbox.ts'
+import { mailQueue, unsentMail, type MailQueue, type OutboxDeps } from './outbox.ts'
 import { UploadSlots } from './uploadSlots.ts'
 
 export interface D1Deps {
@@ -340,7 +341,7 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
         await voidTokens(c, t.user_id)
         await appendAudit(c, d.k, { actor: t.user_id, action: 'user.email_changed', entity: t.user_id })
         // to the old address on purpose: whoever lost the account must hear of it
-        await toAddress(c, before, 'Your email address was changed', 'The email address on your account was changed and your sessions were ended. If this was not you, tell your operator at once.')
+        await toAddress(c, before, SECURITY_SUBJECTS.email_changed, 'The email address on your account was changed and your sessions were ended. If this was not you, tell your operator at once.')
         return before
       })
       if (!old) return invalid()
@@ -385,6 +386,11 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
   app.get('/api/sandbox/outbox', admin, async (_req, reply) => {
     if ((await modeOf(d.db)) !== 'sandbox') return reply.code(404).send({ error: 'not a sandbox' })
     return { mail: (await d.db.query('SELECT id, to_address, subject, body, is_html, created_at FROM sandbox_outbox ORDER BY created_at DESC LIMIT 200')).rows }
+  })
+  // R-NTF-02: the other way round. Mail leaves only in the real mode, and only an admin can mend the mail settings.
+  app.get('/api/mail/unsent', admin, async (_req, reply) => {
+    if ((await modeOf(d.db)) !== 'real') return reply.code(404).send({ error: 'no email leaves a sandbox' })
+    return unsentMail(d.db, now(), !!d.real?.mailer)
   })
 
   // ---------- entities (R-ENT-*) ----------

@@ -15,7 +15,7 @@ Read [who does what](responsibilities.md) and the [due-diligence note](due-dilig
 | [Due-diligence note](due-diligence.md) | For anyone deciding whether to rely on this software. |
 | [Release notes](RELEASE_NOTES.md) | What changed in each version, including gates, warnings and calculations. |
 
-A real instance sends mail through your own SMTP server. Until one is set up, registration, password resets and other steps that send a link are refused: see [sending mail](real-mode.md#sending-mail).
+A real instance sends mail through your own SMTP server. Until one is set up, registration, password resets and other steps that send a link are refused: see [sending mail](real-mode.md#sending-mail). Once it is, look now and then at **Mail that could not be sent** on an admin's **Home**: it names who did not get a mail, why, and what to do.
 
 ## Roles
 
@@ -38,6 +38,10 @@ Your work appears as sections on **Home**, plus **Deal review**, **Content appro
 - **Mail wording waiting for approval** (approver, on **Content approval**): an admin's new wording for mail to investors.
 
 Admin sections: **Instance mode**, **Changes waiting for an admin**, **Regime packs**, **Platform fee**, **Deal settings**, **Switches**, **Deal sheet**, **Investment certificate**, **Mail to investors**, **Receiving accounts**, **Audit log**, **How long things are kept** and, in the sandbox, **Sandbox outbox**.
+
+**Instance mode** is filled in with the operator profile that is saved. If another admin changed it after you opened the page, your change is refused: what you typed stays, with the saved value beside it, and sending again replaces it. Typing in an old date again does not confirm anything anew; the second admin sees every answer before approving.
+
+In the real mode, **Mail that could not be sent** comes first on **Home**. It shows the address, the kind of mail, the reason and what to do, never the subject, the text or the deal.
 
 **Switches** also holds the number of reminders, **Days between payment reminders (0 for none)**, the **Address for complaints**, the working days to answer a proposed new amount and to reconfirm changed terms, and the note on fees shown when a deal is cancelled. Urgent mails, such as those telling an investor not to pay, have fixed words that nobody can edit.
 

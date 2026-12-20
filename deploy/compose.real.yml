@@ -1,11 +1,17 @@
 # Real-mode extras (docs/en/real-mode.md): the payment instructions file and the virus scanner.
+# Your own entries (mail, Sumsub) go in deploy/compose.local.yml, which Git ignores, not here: an upgrade changes this file.
 services:
   app:
     environment:
       PAYMENT_INSTRUCTIONS_FILE: /run/bulma/payment-instructions.json
       CLAMD_HOST: clamav
     volumes:
-      - ./config/local/payment-instructions.json:/run/bulma/payment-instructions.json:ro
+      # a missing file stops the start; the short form would make a folder of that name and start without payment details
+      - type: bind
+        source: ./config/local/payment-instructions.json
+        target: /run/bulma/payment-instructions.json
+        read_only: true
+        bind: { create_host_path: false }
   clamav:
     image: clamav/clamav-debian:1.4
     restart: unless-stopped

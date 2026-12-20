@@ -95,10 +95,11 @@ export interface ReleaseDeps {
 }
 
 /** Mail to the people named on a sheet (staff accounts). */
-async function tellNamed(c: Q, mail: MailQueue, ids: readonly string[], m: { subject: string; body: string }, dealId: string) {
-  const rows = (await c.query<{ id: string; email: string }>('SELECT id, email FROM user_account WHERE id = ANY($1::uuid[]) AND disabled_at IS NULL', [ids]))
-    .rows
-  for (const r of rows) await mail.queue(c, { audience: { kind: 'account', userId: r.id }, to: r.email, subject: m.subject, body: m.body, dealId })
+async function tellNamed(c: Q, mail: MailQueue, ids: readonly string[], m: { subject: string; body: string }, dealId: string, kind: 'account' | 'urgent' = 'account') {
+  // an urgent notice goes to a closed account too, as `decideSend` allows: its holder may still have the sheet
+  const open = kind === 'urgent' ? 'anonymised_at IS NULL' : 'disabled_at IS NULL'
+  const rows = (await c.query<{ id: string; email: string }>(`SELECT id, email FROM user_account WHERE id = ANY($1::uuid[]) AND ${open}`, [ids])).rows
+  for (const r of rows) await mail.queue(c, { audience: { kind, userId: r.id }, to: r.email, subject: m.subject, body: m.body, dealId })
 }
 
 /**
@@ -120,7 +121,9 @@ export async function voidSheet(c: Tx, x: { k: Keyring; mail: MailQueue }, dealI
   ])
   await appendAudit(c, x.k, { actor, action: 'release_sheet.voided', entity: s.id, detail: { deal: dealId, why, approved: s.approved_by !== null } })
   const named = s.approved_by ? [s.prepared_by, s.approved_by] : [s.prepared_by]
-  await tellNamed(c, x.mail, named, voidMail(s.approved_by !== null, why), dealId)
+  // R-OP-01: a sheet of the sandbox days stands for no money, and its signers get no mail about it from the real mode
+  if (!(await c.query(`SELECT 1 FROM release_sheet WHERE id = $1 AND prepared_at >= ${REAL_SINCE}`, [s.id])).rowCount) return true
+  await tellNamed(c, x.mail, named, voidMail(s.approved_by !== null, why), dealId, s.approved_by ? 'urgent' : 'account')
   return true
 }
 

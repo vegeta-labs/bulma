@@ -5,7 +5,7 @@ import { feeConfigErrors, MAX_MINOR, mulDiv, mulDivHalfUp, platformFee, type Fee
 import { GATES, isGateName } from './gate.ts'
 import { DEMO_PACK_TEXTS, demoPackContent, sameDemoSide, statementSide } from './demo.ts'
 import { decideAccept } from './invite.ts'
-import { approvalRefusal, hasDistinctAdminsAndReviewer, isSingleAdminException, roleChangeRefusal, sandboxPaymentInstruction, switchBlockers, type Staff, type SwitchFacts } from './instance.ts'
+import { approvalRefusal, hasDistinctAdminsAndReviewer, isSingleAdminException, refilled, roleChangeRefusal, sameProfile, sandboxPaymentInstruction, switchBlockers, type Staff, type SwitchFacts } from './instance.ts'
 import { effectivePackId, invariantViolations, parsePack, placeholderTexts, thresholds, type RegimePack } from './regimePack.ts'
 
 const POUND = 100n
@@ -272,6 +272,30 @@ describe('instance rules', () => {
   it('TC-DEMO-04 a demo deal being added blocks the switch, and is named', () => {
     expect(codes({ demoAdding: true })).toEqual(['demo_adding'])
     expect(switchBlockers({ ...READY, demoAdding: true })[0]!.message).toMatch(/demo deal is being added/)
+  })
+  it('TC-OP-08 the profile form: an untouched field follows the stored value, an edited one is kept; spaces are no edit', () => {
+    // first load fills the empty form
+    expect(refilled('', null, 'A Person')).toBe('A Person')
+    expect(refilled('', null, null)).toBe('')
+    // loaded again: untouched follows, also when the stored value was removed
+    expect(refilled('A Person', 'A Person', 'B Person')).toBe('B Person')
+    expect(refilled(' A Person ', 'A Person', 'B Person')).toBe('B Person')
+    expect(refilled('A Person', 'A Person', null)).toBe('')
+    // what was typed is now stored
+    expect(refilled(' B Person', 'A Person', 'B Person')).toBe(' B Person')
+    // typing "Ann Lee" over a stored "Ann": the space before the surname survives a reload
+    expect(refilled('Ann ', 'Ann', 'Ann')).toBe('Ann ')
+    // edited, or emptied on purpose: kept
+    expect(refilled('C Person', 'A Person', 'B Person')).toBe('C Person')
+    expect(refilled('', 'A Person', 'B Person')).toBe('')
+  })
+  it('TC-OP-08 a page is current only when all three stored values are the ones it shows', () => {
+    const p = { regulatory_status: 'authorised_firm', accountable_person: 'A Person', accountable_confirmed_on: '2026-11-01' }
+    expect(sameProfile(p, { ...p, accountable_person: ' A Person ' })).toBe(true)
+    expect(sameProfile({ ...p, accountable_person: ' ' }, { ...p, accountable_person: null })).toBe(true)
+    expect(sameProfile(p, { ...p, regulatory_status: null })).toBe(false)
+    expect(sameProfile(p, { ...p, accountable_person: 'B Person' })).toBe(false)
+    expect(sameProfile(p, { ...p, accountable_confirmed_on: '2026-11-02' })).toBe(false)
   })
   it('TC-OP-02 each missing item blocks the switch and is named', () => {
     expect(codes({})).toEqual([])
