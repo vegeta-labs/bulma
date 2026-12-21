@@ -158,7 +158,7 @@ const D4PIPE = 'npx vitest run src/server/d3.test.ts -t "TC-PIP-02 / TC-PIP-03 o
 const REACHALL = 'npx vitest run src/server/d3.test.ts -t "TC-LNK-09 someone who passed" --reporter=dot'
 const MATRIXOWN = 'npx vitest run src/server/d3.test.ts -t "every route tried on someone else" --reporter=dot'
 const MATRIXCHILD = 'npx vitest run src/server/d3.test.ts -t "another deal’s records by their own ids" --reporter=dot'
-const TWELVE = 'npx vitest run src/server/d3.test.ts -t "signed through the route: allowed the day before" --reporter=dot'
+const TWELVE = 'npx vitest run src/server/d3.test.ts -t "signed through the route: allowed up to the end of the day before" --reporter=dot'
 const MALFORMED = 'npx vitest run scripts/checks.test.ts -t "a test name with no case id" --reporter=dot'
 const LEGACYOPEN = 'npx vitest run src/server/d1.test.ts -t "TC-ELG-03 an attempt left open on a bank stored with one wording twice" --reporter=dot'
 const PINNED = 'npx vitest run src/server/d1.test.ts -t "TC-ELG-03 an attempt left open across a switch to another version" --reporter=dot'
@@ -405,8 +405,8 @@ const MUTANTS = [
   ['src/server/requests.ts', 'return { mails: [tell] }', 'return { mails: [] }', 'the person is not told of a two-step reset', D1],
   ['src/server/requests.ts', "if (!u.mfa_enabled_at) throw new Refused('This person has no two-step sign-in to reset.')", '', 'a reset asked for with nothing to reset', D1],
   ['src/maintenance/retention.ts', 'DELETE FROM sandbox_outbox WHERE lower(to_address) IN (', 'DELETE FROM sandbox_outbox WHERE to_address IN (', 'mail under another spelling survives', D1],
-  ['src/maintenance/retention.ts', 'DELETE FROM notification_outbox WHERE user_id = $1 OR lower(to_address) IN (', 'DELETE FROM notification_outbox WHERE user_id = $1 OR to_address IN (', 'D4: queued mail under another spelling survives', D1],
-  ['src/maintenance/retention.ts', 'DELETE FROM notification_outbox WHERE user_id = $1 OR lower', 'DELETE FROM notification_outbox WHERE false AND lower', 'D4: the queue keeps a removed person\'s mail', D1],
+  ['src/maintenance/retention.ts', 'DELETE FROM notification_outbox WHERE user_id = $1 OR (user_id IS NULL AND lower(to_address) IN (', 'DELETE FROM notification_outbox WHERE user_id = $1 OR (user_id IS NULL AND to_address IN (', 'D4: queued mail under another spelling survives', D1],
+  ['src/maintenance/retention.ts', 'DELETE FROM notification_outbox WHERE user_id = $1 OR (user_id', 'DELETE FROM notification_outbox WHERE false AND (user_id', 'D4: the queue keeps a removed person\'s mail', D1],
   ['src/maintenance/retention.ts', '         UNION SELECT lower(email) FROM user_email_history WHERE user_id = $1\n', '', 'mail to an old address survives', D1],
   ['src/maintenance/retention.ts', "AND c.created_at > $1::timestamptz)", "AND $1::timestamptz IS NOT NULL)", 'an abandoned case holds data for ever', D1],
   ['src/maintenance/retention.ts', 'for (const a of applicants) await appendAudit', 'for (const a of []) await appendAudit', 'no record of the applicant to follow up', D1],
@@ -1057,7 +1057,7 @@ const MUTANTS = [
   // D4 chunk 7b: the investor's answer, the deadline and silence (§5.3)
   ['src/lib/deadline.ts', 'if (from >= deadline) break', '', 'D4: a statement running out after the deadline gives time back (§5.3)', D4ST],
   ['src/lib/deadline.ts', '    at = Math.max(at, b)\n', '    at = b\n', 'D4: a shorter statement inside a longer one opens a pause', D4ST],
-  ['src/lib/deadline.ts', 'if (at < n) out.push({ from: new Date(at), to: null })', 'if (false) out.push({ from: new Date(at), to: null })', 'D4: an expired statement never stops the clock', D4ST],
+  ['src/lib/deadline.ts', 'if (at < n) out.push({ from: new Date(at), to: coveredNow ? new Date(n) : null })', 'if (false) out.push({ from: new Date(at), to: coveredNow ? new Date(n) : null })', 'D4: an expired statement never stops the clock', D4ST],
   ['src/lib/deadline.ts', "if (i.clock.state !== 'lapsed') return", "if (i.clock.state === 'open') return", 'D4: exclusion while the clock is paused', D4ST],
   ['src/lib/deadline.ts', "if (onLapse(i.held) !== 'operator_decides') return", 'if (false) return', 'D4: exclusion of someone with no money', D4ST],
   ['src/lib/deadline.ts', 'if (!i.notice?.trim()) return', 'if (!i.notice) return', "D4: exclusion with a blank notice", D4ST],
@@ -1580,9 +1580,20 @@ const MUTANTS = [
   ["src/maintenance/retention.ts", "            redacted_at = coalesce(redacted_at, clock_timestamp())\n      WHERE participation_id = ANY($1::uuid[])`,\n    [parts, REMOVED],\n  )\n  await c.query(\n    `UPDATE refund_payment", "            redacted_at = coalesce(redacted_at, clock_timestamp())\n      WHERE false AND participation_id = ANY($1::uuid[])`,\n    [parts, REMOVED],\n  )\n  await c.query(\n    `UPDATE refund_payment", "D4RET: a removed person's payer details stay", D4RET],
   ["src/maintenance/retention.ts", "for (const table of ['deal_view', 'invitee_policy_ack', 'pending_invite'])", "for (const table of ['invitee_policy_ack', 'pending_invite'])", "D4RET: what a removed person was served stays", D4RET],
   ["src/maintenance/retention.ts", "await c.query('DELETE FROM deal_message WHERE author = $1', [userId])\n", "", "D4RET: a removed person's note to the lead stays", D4RET],
-  ["src/maintenance/retention.ts", "await c.query(`DELETE FROM complaint WHERE user_id = $1 OR lower(from_address) IN (${PERSON_ADDRESSES})`, [userId, entities])\n", "", "D4RET: a removed person's complaint stays", D4RET],
-  ["src/maintenance/retention.ts", "WHERE lower(email) IN (${PERSON_ADDRESSES}) OR targeted_invite IN", "WHERE false AND targeted_invite IN", "D4RET: a removed person stays on the lead's list", D4RET],
-  ["src/maintenance/retention.ts", "await c.query(`UPDATE targeted_invite SET email = $3 WHERE consumed_by = $1 OR lower(email) IN (${PERSON_ADDRESSES})`, [userId, entities, REMOVED_ADDRESS])\n", "", "D4RET: a removed person's personal invitation keeps the address", D4RET],
+  ["src/maintenance/retention.ts", "await c.query(`DELETE FROM complaint WHERE user_id = $1 OR lower(from_address) IN (${OWN_ADDRESSES})`, [userId, entities])\n", "", "D4RET: a removed person's complaint stays", D4RET],
+  ["src/maintenance/retention.ts", "WHERE lower(email) IN (${OWN_ADDRESSES}) OR targeted_invite IN", "WHERE false AND targeted_invite IN", "D4RET: a removed person stays on the lead's list", D4RET],
+  ["src/maintenance/retention.ts", "await c.query(`UPDATE targeted_invite SET email = $3 WHERE consumed_by = $1 OR lower(email) IN (${OWN_ADDRESSES})`, [userId, entities, REMOVED_ADDRESS])\n", "", "D4RET: a removed person's personal invitation keeps the address", D4RET],
+  // Codex 0.4.1 r1 #5: an address on the person's entity that another account holds is that account's, not theirs
+  ["src/maintenance/retention.ts", "WHERE id <> $1\n                 UNION", "WHERE false\n                 UNION", "RET5: another account's address goes with the person who named it", D4RET],
+  ["src/maintenance/retention.ts", "FROM user_email_history WHERE user_id <> $1\n", "FROM user_email_history WHERE false\n", "RET5: an address another account had goes with the person who named it", D4RET],
+  ["src/maintenance/retention.ts", "WHERE user_id <> $1 AND new_email IS NOT NULL)`", "WHERE false)`", "RET5: the address another account is changing to goes with the person who named it", D4RET],
+  ["src/maintenance/retention.ts", "WHERE user_id = $1 OR (user_id IS NULL AND lower", "WHERE user_id = $1 OR (true AND lower", "RET5: mail tied to another account goes by an address", D4RET],
+  ["src/maintenance/retention.ts", "DELETE FROM sandbox_outbox WHERE lower(to_address) IN (${OWN_ADDRESSES})", "DELETE FROM sandbox_outbox WHERE lower(to_address) IN (${PERSON_ADDRESSES})", "RET5: sandbox mail of another account goes", D4RET],
+  ["src/maintenance/retention.ts", "OR lower(reply_to) IN (${OWN_ADDRESSES})", "OR lower(reply_to) IN (${PERSON_ADDRESSES})", "RET5: sandbox mail with another account's address to reply to goes", D4RET],
+  ["src/maintenance/retention.ts", "lower(to_address) IN (${OWN_ADDRESSES}))`", "lower(to_address) IN (${PERSON_ADDRESSES}))`", "RET5: queued mail with no account at another account's address goes", D4RET],
+  ["src/maintenance/retention.ts", "lower(from_address) IN (${OWN_ADDRESSES})", "lower(from_address) IN (${PERSON_ADDRESSES})", "RET5: another account's emailed complaint goes", D4RET],
+  ["src/maintenance/retention.ts", "WHERE lower(email) IN (${OWN_ADDRESSES}) OR targeted_invite", "WHERE lower(email) IN (${PERSON_ADDRESSES}) OR targeted_invite", "RET5: another account leaves the lead's list", D4RET],
+  ["src/maintenance/retention.ts", "consumed_by = $1 OR lower(email) IN (${OWN_ADDRESSES})", "consumed_by = $1 OR lower(email) IN (${PERSON_ADDRESSES})", "RET5: another account's invitation loses its address", D4RET],
   ["src/maintenance/retention.ts", "await c.query(`UPDATE person_version SET fields = '{}', anonymised_at = $2 WHERE id IN (${DEAL_PEOPLE}) AND anonymised_at IS NULL`, [dealId, now.toISOString()])\n", "", "D4RET: contacts and recipients outlive the deal", D4RET],
   ["src/maintenance/retention.ts", "JSON.stringify(withoutPeople(draft))", "JSON.stringify(draft)", "D4RET: the working copy keeps the contact", D4RET],
   ["src/maintenance/retention.ts", "await c.query('UPDATE message SET subject = NULL, body = NULL, sha256 = NULL, erased_at = $2 WHERE deal_id = $1 AND erased_at IS NULL', [dealId, now.toISOString()])\n", "", "D4RET: messages outlive the deal", D4RET],
@@ -3151,6 +3162,18 @@ const MUTANTS = [
   ["src/server/d1.ts", "      await liveShare(c, req.user!)\n      await dealsBeforeEntity(c, id)\n", "      await liveShare(c, req.user!)\n", "D5 r3 R8: an entity change holds the entity before the deals", 'npx vitest run src/server/d3.test.ts -t "Codex r3 R8" --reporter=dot'],
   ["src/server/d1.ts", "        await dealsBeforeEntity(c, id)\n        const e = await ownEntity", "        const e = await ownEntity", "D5 r3 R8: a file added holds the entity before the deals", 'npx vitest run src/server/d3.test.ts -t "Codex r3 R8" --reporter=dot'],
   ["src/server/d1.ts", "      await dealsBeforeEntity(c, owner.entity_id)\n", "", "D5 r3 R8: a KYC decision holds the entity before the deals", 'npx vitest run src/server/d3.test.ts -t "Codex r3 R8" --reporter=dot'],
+  ["src/lib/eligibility.ts", "[new Date(utc - 3_600_000), new Date(utc)]", "[new Date(utc), new Date(utc - 3_600_000)]", "FPO 48: a summer statement runs out an hour late", RULES],
+  ["src/lib/eligibility.ts", "[new Date(utc - 3_600_000), new Date(utc)]", "[new Date(utc - 3_600_000)]", "FPO 48: a winter day starts an hour early", RULES],
+  ["src/lib/eligibility.ts", "Math.min(d, last)", "d", "FPO 48: 29 February runs on into March", RULES],
+  ["src/lib/eligibility.ts", "ukDate(signedAt).split('-')", "signedAt.toISOString().slice(0, 10).split('-')", "FPO 48: the UTC date counts, not the UK date", RULES],
+  ["src/lib/eligibility.ts", "timeZone: 'Europe/London'", "timeZone: 'UTC'", "FPO 48: the day is counted in UTC", RULES],
+  ["src/server/d1.ts", "const signedOn = ukDate(t)", "const signedOn = t.toISOString().slice(0, 10)", "FPO 48: signed_on is the UTC date", 'npx vitest run src/server/d1.test.ts -t "TC-ELG-02" --reporter=dot'],
+  ["src/server/d1.ts", "statementExpiry(t).toISOString()", "new Date(t.getTime() + 365 * 86_400_000).toISOString()", "FPO 48: the route stores a year from the signing time", TWELVE],
+  ["src/store/migrations/009_statement_expiry_uk.sql", "AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/London')::date + interval '1 year')::timestamp AT TIME ZONE 'Europe/London'\n WHERE", "AT TIME ZONE 'UTC' AT TIME ZONE 'UTC')::date + interval '1 year')::timestamp AT TIME ZONE 'UTC'\n WHERE", "FPO 48: migration 009 counts in UTC", 'npx vitest run src/server/d1.test.ts -t "TC-ELG-02" --reporter=dot'],
+  ["src/store/migrations/009_statement_expiry_uk.sql", "SET expires_at = ((((expires_at AT TIME ZONE 'UTC') - interval '1 year') AT TIME ZONE 'UTC'", "SET expires_at = ((created_at", "FPO 48: migration 009 takes the database's clock for the signing", 'npx vitest run src/server/d1.test.ts -t "TC-ELG-02" --reporter=dot'],
+  ["src/store/migrations/009_statement_expiry_uk.sql", " WHERE expires_at >", " WHERE expires_at IS NOT NULL OR expires_at >", "FPO 48: migration 009 moves an earlier end later", 'npx vitest run src/server/d1.test.ts -t "TC-ELG-02" --reporter=dot'],
+  ["src/lib/deadline.ts", "  else if (!coveredNow) out.push({ from: new Date(n), to: null })\n", "", "FPO 48: at the instant a statement runs out the reconfirmation clock still runs", D4ST],
+  ["src/lib/deadline.ts", "to: coveredNow ? new Date(n) : null", "to: null", "FPO 48: at the instant a statement is renewed the reconfirmation clock stays paused", D4ST],
 ]
 
 let survived = 0

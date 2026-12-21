@@ -143,6 +143,14 @@ const PERSON_ADDRESSES = `SELECT lower(email) FROM user_account WHERE id = $1
          UNION SELECT lower(email) FROM user_email_history WHERE user_id = $1
          UNION SELECT lower(new_email) FROM account_token WHERE user_id = $1 AND new_email IS NOT NULL
          UNION SELECT lower(email) FROM entity_party WHERE entity_id = ANY($2::uuid[]) AND email IS NOT NULL`
+/**
+ * Of those, the ones no other account holds or held: its address, one it had, one it is changing to. Rows found only by an address
+ * another account holds are that account's: a director named on this person's entity can be an investor too (Codex 0.4.1 r1 #5).
+ */
+const OWN_ADDRESSES = `(${PERSON_ADDRESSES})
+         EXCEPT (SELECT lower(email) FROM user_account WHERE id <> $1
+                 UNION SELECT lower(email) FROM user_email_history WHERE user_id <> $1
+                 UNION SELECT lower(new_email) FROM account_token WHERE user_id <> $1 AND new_email IS NOT NULL)`
 
 async function removePerson(db: Db, k: Keyring, userId: string, now: Date): Promise<boolean> {
   return tx(db, async (c) => {
@@ -155,11 +163,12 @@ async function removePerson(db: Db, k: Keyring, userId: string, now: Date): Prom
     const applicants = (await c.query<{ provider: string; provider_ref: string }>('SELECT provider, provider_ref FROM kyc_case WHERE entity_id = ANY($1::uuid[]) AND provider_ref IS NOT NULL UNION SELECT provider, provider_ref FROM kyc_provider_ref WHERE entity_id = ANY($1::uuid[])', [entities])).rows
     await c.query('INSERT INTO file_deletion (storage_key) SELECT storage_key FROM stored_file WHERE owner_id = ANY($1::uuid[]) ON CONFLICT DO NOTHING', [entities])
     // mail the sandbox kept: to any address this person has had, to anyone named on their entities, however it was typed
-    await c.query(`DELETE FROM sandbox_outbox WHERE lower(to_address) IN (${PERSON_ADDRESSES}) OR lower(reply_to) IN (${PERSON_ADDRESSES})`, [userId, entities])
+    await c.query(`DELETE FROM sandbox_outbox WHERE lower(to_address) IN (${OWN_ADDRESSES}) OR lower(reply_to) IN (${OWN_ADDRESSES})`, [userId, entities])
     // whom a lead's message was meant for (R-COM-03): the person's rows go; the message stays on the deal's clock
     await c.query('DELETE FROM message_recipient WHERE user_id = $1', [userId])
-    // queued or sent, the durable queue keeps an address and a subject: the same addresses, and anything tied to the account
-    await c.query(`DELETE FROM notification_outbox WHERE user_id = $1 OR lower(to_address) IN (${PERSON_ADDRESSES})`, [userId, entities])
+    // queued or sent, the durable queue keeps an address and a subject: anything tied to the account, and by the same addresses
+    // what is tied to no account; a row tied to another account is theirs, whatever address it was written to
+    await c.query(`DELETE FROM notification_outbox WHERE user_id = $1 OR (user_id IS NULL AND lower(to_address) IN (${OWN_ADDRESSES}))`, [userId, entities])
     await removeParts(c, userId, entities)
     await c.query('DELETE FROM user_email_history WHERE user_id = $1', [userId])
     await c.query('DELETE FROM eligibility_reopen WHERE user_id = $1', [userId])
@@ -246,14 +255,14 @@ async function removeParts(c: Tx, userId: string, entities: string[]) {
   for (const table of ['deal_view', 'invitee_policy_ack', 'pending_invite']) await c.query(`DELETE FROM ${table} WHERE user_id = $1`, [userId])
   // what they wrote to a deal's team, and complaints: from their form, or emailed from one of their addresses
   await c.query('DELETE FROM deal_message WHERE author = $1', [userId])
-  await c.query(`DELETE FROM complaint WHERE user_id = $1 OR lower(from_address) IN (${PERSON_ADDRESSES})`, [userId, entities])
+  await c.query(`DELETE FROM complaint WHERE user_id = $1 OR lower(from_address) IN (${OWN_ADDRESSES})`, [userId, entities])
   // the lead's list and the personal invitations: rows they took up, or sent to an address of theirs
   await c.query(
     `UPDATE pipeline_entry SET name = $3, email = $4, private_note = NULL
-      WHERE lower(email) IN (${PERSON_ADDRESSES}) OR targeted_invite IN (SELECT id FROM targeted_invite WHERE consumed_by = $1)`,
+      WHERE lower(email) IN (${OWN_ADDRESSES}) OR targeted_invite IN (SELECT id FROM targeted_invite WHERE consumed_by = $1)`,
     [userId, entities, REMOVED, REMOVED_ADDRESS],
   )
-  await c.query(`UPDATE targeted_invite SET email = $3 WHERE consumed_by = $1 OR lower(email) IN (${PERSON_ADDRESSES})`, [userId, entities, REMOVED_ADDRESS])
+  await c.query(`UPDATE targeted_invite SET email = $3 WHERE consumed_by = $1 OR lower(email) IN (${OWN_ADDRESSES})`, [userId, entities, REMOVED_ADDRESS])
 }
 
 interface DealRow { id: string; ended_at: Date | null; retention_hold: boolean }

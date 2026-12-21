@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { SumsubKyc } from '../adapters/sumsub.ts'
 import {
-  bankAskable, coolingOffCounts, coolingOffOver, statementClosed, warningVariant, isQualified, judgeStatement, lockAfterFailure, lockedUntil, markAssessment, nextEligibilityStep, pickQuestions, preparation, statementAnswers, statementExpiry, stepOpen, type EligibilityFacts, type StatementAnswers,
+  bankAskable, coolingOffCounts, coolingOffOver, statementClosed, warningVariant, isQualified, judgeStatement, lockAfterFailure, lockedUntil, markAssessment, nextEligibilityStep, pickQuestions, preparation, statementAnswers, statementExpiry, stepOpen, ukDate, ukDayStart, type EligibilityFacts, type StatementAnswers,
 } from './eligibility.ts'
 import { addYears, afterProviderDecision, entityGaps, bankDetailsGiven, entityStatus, isBeneficialOwner, kycPassed, relationshipEnd, retentionDue, sameHolder } from './entity.ts'
 import { textParts } from './legalText.ts'
@@ -70,9 +70,37 @@ describe('statement', () => {
   it('TC-ELG-02 hostile answers are refused by the schema', () => {
     for (const bad of [{}, { category: 'x' }, { category: 'neither', extra: 1 }, hnw('-1'), hnw('1.5'), hnw('1e9'), { ...soph({}), sophisticated: { ...soph({}).sophisticated, director: { yes: true, name: '' } } }]) expect(statementAnswers.safeParse(bad).success).toBe(false)
   })
-  it('TC-ELG-02 expires twelve months on, and the 29th of February falls back', () => {
-    expect(statementExpiry(new Date('2026-03-10T12:00:00Z')).toISOString()).toBe('2027-03-10T12:00:00.000Z')
-    expect(statementExpiry(new Date('2028-02-29T12:00:00Z')).toISOString()).toBe('2029-02-28T12:00:00.000Z')
+  it('TC-ELG-02 runs out at 00:00 London on the anniversary of the UK signing date (FPO arts 48(2)(a), 50A(1)(a)); the 29th of February falls back', () => {
+    const at = (s: string) => statementExpiry(new Date(s)).toISOString()
+    // winter: London is UTC; any time of the day gives the same end
+    expect(at('2026-03-10T12:00:00Z')).toBe('2027-03-10T00:00:00.000Z')
+    expect(at('2026-03-10T00:00:00Z')).toBe('2027-03-10T00:00:00.000Z')
+    expect(at('2026-03-10T23:59:59.999Z')).toBe('2027-03-10T00:00:00.000Z')
+    // summer: 14 September 2026 in London runs out at 00:00 BST on 14 September 2027, the day it no longer counts
+    expect(at('2026-09-14T15:00:00Z')).toBe('2027-09-13T23:00:00.000Z')
+    // 23:30 UTC is already the next day in London: the UK date counts, not the UTC one
+    expect(at('2026-09-13T23:30:00Z')).toBe('2027-09-13T23:00:00.000Z')
+    expect(at('2026-09-13T22:59:59.999Z')).toBe('2027-09-12T23:00:00.000Z')
+    // signed in winter, ending in summer, and the other way round (summer time ends 25 Oct 2026, 31 Oct 2027, 29 Oct 2028)
+    expect(at('2026-10-26T12:00:00Z')).toBe('2027-10-25T23:00:00.000Z')
+    expect(at('2027-10-30T12:00:00Z')).toBe('2028-10-30T00:00:00.000Z')
+    expect(at('2026-03-28T12:00:00Z')).toBe('2027-03-28T00:00:00.000Z')
+    expect(at('2026-03-30T12:00:00Z')).toBe('2027-03-29T23:00:00.000Z')
+    // 29 February: no anniversary, so the earlier day; 28 February stays 28 February
+    expect(at('2028-02-29T12:00:00Z')).toBe('2029-02-28T00:00:00.000Z')
+    expect(at('2027-02-28T12:00:00Z')).toBe('2028-02-28T00:00:00.000Z')
+    expect(at('2027-12-31T23:59:00Z')).toBe('2028-12-31T00:00:00.000Z')
+  })
+  it('TC-ELG-02 the UK date and the start of a UK day', () => {
+    expect(ukDate(new Date('2026-09-13T22:59:59.999Z'))).toBe('2026-09-13')
+    expect(ukDate(new Date('2026-09-13T23:00:00Z'))).toBe('2026-09-14')
+    expect(ukDate(new Date('2026-12-31T23:59:59.999Z'))).toBe('2026-12-31')
+    expect(ukDayStart('2027-03-28').toISOString()).toBe('2027-03-28T00:00:00.000Z') // the clocks go forward at 01:00 that day
+    expect(ukDayStart('2027-03-29').toISOString()).toBe('2027-03-28T23:00:00.000Z')
+    expect(ukDayStart('2027-10-31').toISOString()).toBe('2027-10-30T23:00:00.000Z') // the clocks go back at 02:00 BST that day
+    expect(ukDayStart('2027-11-01').toISOString()).toBe('2027-11-01T00:00:00.000Z')
+    expect(ukDayStart('1972-01-01').toISOString()).toBe('1972-01-01T00:00:00.000Z')
+    expect(() => ukDayStart('1945-06-01')).toThrow('before 1972') // double summer time: refused, not a wrong midnight
   })
 })
 

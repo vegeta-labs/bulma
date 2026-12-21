@@ -822,6 +822,12 @@ describe('deadlines in working days', () => {
       { from: start, to: d('14T00:00:00') },
     ])
     expect(statementPauses([], now, start)).toEqual([])
+    // the two ends, as the gate counts them (`expiresAt > now`, renewed from the instant it is made): paused at the very instant
+    // a statement runs out, running again at the very instant one is renewed
+    expect(statementPauses([{ from: d('01T00:00:00'), to: now }], start, now)).toEqual([{ from: now, to: null }])
+    expect(statementPauses([{ from: d('01T00:00:00'), to: d('20T00:00:00') }, { from: now, to: d('30T00:00:00') }], start, now)).toEqual([
+      { from: d('20T00:00:00'), to: now },
+    ])
   })
 
   it('TC-STAT-05 the operator excludes a silent person only after the deadline, with money, with the pack\'s notice and a basis', () => {

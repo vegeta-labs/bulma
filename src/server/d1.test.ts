@@ -1658,7 +1658,7 @@ describe('eligibility', () => {
     expect((await send('POST', '/api/eligibility/warning', u, { kind: 'warning_block', decision: 'continue' })).statusCode).toBe(200)
     s = await state(u)
     expect(s).toMatchObject({ qualified: true, next: null })
-    expect(s.statement_expires_at).toBe('2027-06-01T09:00:00.000Z')
+    expect(s.statement_expires_at).toBe('2027-05-31T23:00:00.000Z') // signed 1 June 2026 in London: it counts up to the end of 31 May 2027 (BST)
     expect(s.assessment_used_up).toBe(false)
     const ev = await send('GET', `/api/review/users/${u.id}/evidence`, reviewer)
     expect(ev.statusCode).toBe(200)
@@ -1706,12 +1706,58 @@ describe('eligibility', () => {
     expect(JSON.stringify(again.json())).not.toMatch(/answer|change|figure|threshold/i)
     expect((await t.owner.query('SELECT 1 FROM eligibility_statement WHERE user_id = $1', [u.id])).rowCount).toBe(1)
     const saved = clock
-    clock = new Date('2027-06-01T08:59:59.000Z')
+    // twelve months end at 00:00 London on 1 June 2027, the anniversary of the UK signing date (FPO art 48(2)(a))
+    clock = new Date('2027-05-31T22:59:59.999Z')
     expect((await statement(u)).statusCode).toBe(409)
-    clock = new Date('2027-06-01T09:00:00.000Z')
+    clock = new Date('2027-05-31T23:00:00.000Z')
     expect((await state(u)).ended).toBe(false)
     expect((await statement(u)).json().qualifies).toBe(true)
     clock = saved
+  })
+  it('TC-ELG-02 signed at 23:30 UTC in summer: the UK date is the signing date and the twelve months run from it', async () => {
+    const saved = clock
+    try {
+      clock = new Date('2026-06-01T23:30:00.000Z') // 00:30 on 2 June in London
+      const u = await investor('late-signer@example.test')
+      expect((await statement(u)).json().qualifies).toBe(true)
+      const row = (await t.owner.query<{ signed_on: string; expires_at: Date }>('SELECT signed_on::text AS signed_on, expires_at FROM eligibility_statement WHERE user_id = $1', [u.id])).rows[0]!
+      expect([row.signed_on, row.expires_at.toISOString()]).toEqual(['2026-06-02', '2027-06-01T23:00:00.000Z'])
+    } finally {
+      clock = saved
+    }
+  })
+  it('TC-ELG-02 migration 009 brings statements stored up to 0.4.1 forward to 00:00 London on the anniversary; none moves later', async () => {
+    const u = await investor('stored-before@example.test')
+    const { readFileSync } = await import('node:fs')
+    const sql = readFileSync(new URL('../store/migrations/009_statement_expiry_uk.sql', import.meta.url), 'utf8')
+    const c = await t.owner.connect()
+    try {
+      // in a transaction rolled back at the end: the migration must not touch the other tests' statements
+      await c.query('BEGIN')
+      await c.query("SET LOCAL TimeZone = 'America/New_York'") // the session's zone does not change the result
+      // the old ends, written by 0.4.1 from the app's clock; created_at is the database's clock, a moment later, as it can be
+      const add = (signed: string, expires: string) =>
+        c.query(
+          "INSERT INTO eligibility_statement (id, user_id, regime, pack_id, category, qualifies, answers, signed_name, signed_on, payload_sha256, ip, auth_method, expires_at, created_at) SELECT gen_random_uuid(), $1, r.regime, i.active_pack_id, 'high_net_worth', true, '{}', 'Fay Fictional', $2::timestamptz::date, 'x', 'x', 'password', $3, $2::timestamptz + interval '5 ms' FROM instance_profile i JOIN regime_pack r ON r.id = i.active_pack_id",
+          [u.id, signed, expires],
+        )
+      await add('2026-09-14T15:00:00Z', '2027-09-14T15:00:00Z')
+      await add('2026-09-13T23:30:00Z', '2027-09-13T23:30:00Z') // 00:30 on 14 September in London
+      await add('2026-06-01T22:59:59.999Z', '2027-06-01T22:59:59.999Z') // 23:59 on 1 June in London; the row is written on 2 June
+      await add('2028-02-29T12:00:00Z', '2029-02-28T12:00:00Z')
+      // 23:30 UTC on 30 October 2027 is 31 October in London, still summer time; a year on the clocks have gone back, so the old
+      // end, 23:30 UTC on 30 October 2028, is earlier than 00:00 London on 31 October: kept
+      await add('2027-10-30T23:30:00Z', '2028-10-30T23:30:00Z')
+      await add('2026-10-26T12:00:00Z', '2027-10-26T12:00:00Z') // winter signing, summer anniversary
+      await add('2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z') // signed at 00:00 in winter: the end is already right and stays
+      await c.query(sql) // once only: schema_migrations keeps it from running again
+      const ends = (await c.query<{ e: Date }>('SELECT expires_at AS e FROM eligibility_statement WHERE user_id = $1 ORDER BY created_at', [u.id])).rows.map((r) => r.e.toISOString())
+      // in the order signed: 1 Jan, 1 June, 13 Sep 23:30 UTC, 14 Sep, 26 Oct, 30 Oct 2027 23:30 UTC, 29 Feb
+      expect(ends).toEqual(['2027-01-01T00:00:00.000Z', '2027-05-31T23:00:00.000Z', '2027-09-13T23:00:00.000Z', '2027-09-13T23:00:00.000Z', '2027-10-25T23:00:00.000Z', '2028-10-30T23:30:00.000Z', '2029-02-28T00:00:00.000Z'])
+    } finally {
+      await c.query('ROLLBACK')
+      c.release()
+    }
   })
   it('TC-ELG-02 a figure under the test is signed as not qualifying and says nothing about why; every other failing answer too', async () => {
     const low = await investor('low.figure@example.test')

@@ -19,7 +19,7 @@ Get the code and choose a release. The [release notes](RELEASE_NOTES.md) list th
 ```
 git clone https://github.com/vegeta-labs/bulma.git
 cd bulma
-git checkout v0.4.1
+git checkout v0.4.2
 ```
 
 Then run these from that folder.

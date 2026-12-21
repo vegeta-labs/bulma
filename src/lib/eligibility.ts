@@ -79,15 +79,36 @@ export function judgeStatement(p: Pick<RegimePack, 'thresholds' | 'regime'>, a: 
   return { qualifies: problems.length === 0 && meets, problems }
 }
 
-/** Twelve calendar months on; the 31st falls back to the end of a shorter month. */
+/** The date in the UK (Europe/London) at an instant, as YYYY-MM-DD. */
+export function ukDate(at: Date): string {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(at)
+  const part = (type: string) => parts.find((x) => x.type === type)!.value
+  return `${part('year')}-${part('month')}-${part('day')}`
+}
+
+/** The instant a UK date (YYYY-MM-DD) starts: 00:00 in London, which is 00:00 UTC in winter and 23:00 UTC the day before in summer. */
+export function ukDayStart(date: string): Date {
+  const [y, m, d] = date.split('-').map(Number) as [number, number, number]
+  // before 1972 London was not always UTC or UTC+1 (double summer time); only the server's own clock reaches this
+  if (!(y >= 1972)) throw new Error(`UK days before 1972 are not supported: ${date}`)
+  const utc = Date.UTC(y, m - 1, d)
+  // London is UTC or one hour ahead and never changes at midnight. In summer 23:00 UTC the day before is already the date and is
+  // its midnight; in winter that is still the day before, and 00:00 UTC is
+  const start = [new Date(utc - 3_600_000), new Date(utc)].find((t) => ukDate(t) === date)
+  if (!start) throw new Error(`no London midnight found for ${date}`)
+  return start
+}
+
+/**
+ * R-ELG-03, FPO arts 48(2)(a) and 50A(1)(a): a statement counts if it was signed "within the period of twelve months ending with
+ * the day on which the communication is made". So one signed on a UK date works up to the end of the day before that date a year
+ * on, and runs out at 00:00 London on the anniversary. Signed on 29 February, it runs out at 00:00 on 28 February: the earlier
+ * reading of a day that has no anniversary. The same instant ends the twelve months a non-qualifying statement stands (R-ELG-04).
+ */
 export function statementExpiry(signedAt: Date): Date {
-  const d = new Date(signedAt.getTime())
-  const day = d.getUTCDate()
-  d.setUTCDate(1)
-  d.setUTCFullYear(d.getUTCFullYear() + 1)
-  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate()
-  d.setUTCDate(Math.min(day, last))
-  return d
+  const [y, m, d] = ukDate(signedAt).split('-').map(Number) as [number, number, number]
+  const last = new Date(Date.UTC(y + 1, m, 0)).getUTCDate()
+  return ukDayStart(`${y + 1}-${String(m).padStart(2, '0')}-${String(Math.min(d, last)).padStart(2, '0')}`)
 }
 
 export interface AttemptFact {

@@ -103,7 +103,10 @@ export function statementPauses(covers: readonly Cover[], start: Date, now: Date
     if (a > at) out.push({ from: new Date(at), to: new Date(a) })
     at = Math.max(at, b)
   }
-  if (at < n) out.push({ from: new Date(at), to: null })
+  // as the gate counts it: a statement covers from the instant it is made up to, not at, its end (`expiresAt > now`)
+  const coveredNow = covers.some((c) => c.from.getTime() <= n && n < c.to.getTime())
+  if (at < n) out.push({ from: new Date(at), to: coveredNow ? new Date(n) : null })
+  else if (!coveredNow) out.push({ from: new Date(n), to: null })
   return out
 }
 

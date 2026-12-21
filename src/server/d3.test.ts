@@ -12110,6 +12110,85 @@ describe('D4 retention: the person, the deal and the transaction clocks (R-KYC-0
     expect(await one('SELECT records_erased_at FROM deal WHERE id = $1', [deal])).toEqual({ records_erased_at: null })
   })
 
+  it('TC-KYC-07 a person at the end of retention takes nothing of another account with them: an address on their entity that someone else holds keeps that person’s mail, complaint and invitation (Codex 0.4.1 r1 #5)', async () => {
+    const deal = await liveDeal(lead)
+    const a = await investor(deal)
+    const b = await investor(deal)
+    expect((await commit(b.u, deal, b.entity, '1000000')).statusCode).toBe(200)
+    // A names B as a director, with B's own address typed another way, and a director with no account
+    const bAddr = b.u.email.toUpperCase()
+    const lone = unique('lone.director')
+    // an address B had before, and one a third person is changing to
+    const bOld = unique('b.old')
+    const c = await person(unique('changing'))
+    const cNew = unique('c.new')
+    expect((await inject('POST', '/api/account/email', c, { email: cNew, password: PW })).statusCode).toBe(200)
+    for (const email of [bAddr, lone, bOld, cNew])
+      await t.owner.query(
+        "INSERT INTO entity_party (id, entity_id, entity_version, name, email, kind) SELECT gen_random_uuid(), id, current_version, 'Dee Director', $2, 'director' FROM legal_entity WHERE id = $1",
+        [a.entity, email],
+      )
+    // B's mail, complaint and invitation, each found only by B's address or tied to B
+    const other = await liveDeal(lead)
+    expect((await inject('POST', `/api/deals/${other}/pipeline`, lead, { text: `Bea Kept\t${b.u.email}\t10000\tdefault` })).statusCode).toBe(200)
+    expect((await inject('POST', `/api/deals/${other}/targeted`, lead, { email: b.u.email, link_id: await defaultLink(other), allows_reentry: false })).statusCode).toBe(200)
+    expect((await inject('POST', '/api/my/deals/' + deal + '/pass', a.u, {})).statusCode).toBe(200)
+    const ended = (await endedAt(a.u))!
+    const due = at(ended, 5, 1)
+    const queue = async (to: string, user: string | null, status: 'queued' | 'failed') =>
+      t.owner.query(
+        `INSERT INTO notification_outbox (id, mode, audience, user_id, to_address, subject, status, next_attempt_at, finished_at, key_id, wrapped_key, body_sealed)
+         VALUES (gen_random_uuid(), 'sandbox', $3, $2, $1, 'Kept apart', $4, $5, CASE WHEN $4 = 'queued' THEN NULL ELSE $5::timestamptz END,
+                 CASE WHEN $4 = 'queued' THEN 'k' END, CASE WHEN $4 = 'queued' THEN '\\x00'::bytea END, CASE WHEN $4 = 'queued' THEN '\\x00'::bytea END)`,
+        [to, user, user ? 'urgent' : 'address', status, due],
+      )
+    await queue(bAddr, b.u.id, 'queued')
+    await queue(bAddr, null, 'failed')
+    await queue(lone, null, 'failed')
+    await t.owner.query('INSERT INTO user_email_history (user_id, email) VALUES ($1, $2)', [b.u.id, bOld])
+    await queue(bOld, null, 'failed')
+    // tied to B, at an address only A's entity names: B's all the same
+    await queue(lone, b.u.id, 'failed')
+    await t.owner.query("INSERT INTO sandbox_outbox (id, to_address, subject, body, created_at) VALUES (gen_random_uuid(), $1, 's', 'b', $2), (gen_random_uuid(), $3, 's', 'b', $2), (gen_random_uuid(), $4, 's', 'b', $2), (gen_random_uuid(), $5, 's', 'b', $2)", [
+      bAddr,
+      due,
+      lone,
+      cNew,
+      bOld,
+    ])
+    // a lead's message to someone else, with B's address to reply to
+    await t.owner.query("INSERT INTO sandbox_outbox (id, to_address, reply_to, subject, body, created_at) VALUES (gen_random_uuid(), 'someone.else@example.test', $1, 's', 'b', $2)", [bAddr, due])
+    await t.owner.query(
+      "INSERT INTO complaint (id, channel, from_address, body, received_at, recorded_by) VALUES (gen_random_uuid(), 'email', $1, 'Kept complaint', $2, $3)",
+      [bAddr, due, admin.id],
+    )
+    const bRows = async () => ({
+      queue: await count("SELECT count(*) AS n FROM notification_outbox WHERE lower(to_address) = lower($1) AND subject = 'Kept apart'", [b.u.email]),
+      sandbox: await count("SELECT count(*) AS n FROM sandbox_outbox WHERE lower(to_address) = lower($1) AND created_at = $2", [b.u.email, due]),
+      complaint: await count("SELECT count(*) AS n FROM complaint WHERE lower(from_address) = lower($1)", [b.u.email]),
+      invite: await count('SELECT count(*) AS n FROM targeted_invite WHERE deal_id = $1 AND lower(email) = lower($2)', [other, b.u.email]),
+      list: await count("SELECT count(*) AS n FROM pipeline_entry WHERE deal_id = $1 AND name = 'Bea Kept' AND lower(email) = lower($2)", [other, b.u.email]),
+    })
+    const kept = async () => ({
+      ...(await bRows()),
+      old: await count('SELECT count(*) AS n FROM notification_outbox WHERE to_address = $1', [bOld]),
+      oldSandbox: await count('SELECT count(*) AS n FROM sandbox_outbox WHERE to_address = $1 AND created_at = $2', [bOld, due]),
+      tied: await count('SELECT count(*) AS n FROM notification_outbox WHERE to_address = $1 AND user_id = $2', [lone, b.u.id]),
+      replyTo: await count('SELECT count(*) AS n FROM sandbox_outbox WHERE lower(reply_to) = lower($1) AND created_at = $2', [b.u.email, due]),
+      changing: await count('SELECT count(*) AS n FROM sandbox_outbox WHERE to_address = $1 AND created_at = $2', [cNew, due]),
+    })
+    const before = await kept()
+    expect(before).toEqual({ queue: 2, sandbox: 1, complaint: 1, invite: 1, list: 1, old: 1, oldSandbox: 1, tied: 1, replyTo: 1, changing: 1 })
+
+    const r = await run(due)
+    expect(r.removed).toContain(a.u.id)
+    expect(r.removed).not.toContain(b.u.id)
+    expect(await kept()).toEqual(before)
+    // an address no one else holds still goes with the person who named it
+    expect(await count('SELECT count(*) AS n FROM notification_outbox WHERE lower(to_address) = lower($1) AND user_id IS NULL', [lone])).toBe(0)
+    expect(await count('SELECT count(*) AS n FROM sandbox_outbox WHERE lower(to_address) = lower($1)', [lone])).toBe(0)
+  })
+
   it('TC-KYC-07 the deal’s clock: five years after a cancellation or a rejection, contacts and recipients with no account, the investee’s files, messages and the lead’s list go; a legal hold stops it; a live deal is untouched', async () => {
     const deal = await liveDeal(lead)
     const live = await liveDeal(lead)
@@ -13508,7 +13587,7 @@ describe('the access matrix, every route from the route table (TC-AUTHZ-01, TC-A
 })
 
 describe('the statement after twelve months and its renewal (TC-GATE-03, TC-ELG-03, R-ELG-03, decision R15)', () => {
-  it('TC-GATE-03 / TC-ELG-03 signed through the route: allowed the day before twelve months, refused the day after with own papers still served; renewal re-signs the statement only, no new attempt', async () => {
+  it('TC-GATE-03 / TC-ELG-03 signed through the route: allowed up to the end of the day before the anniversary, refused from 00:00 London on it with own papers still served; renewal re-signs the statement only, no new attempt', async () => {
     const start = clock
     try {
       const ownLead = await person(unique('rlead'))
@@ -13522,13 +13601,14 @@ describe('the statement after twelve months and its renewal (TC-GATE-03, TC-ELG-
       const tests = await attempts()
       expect(tests).toBe(1)
       const expires = (await t.owner.query<{ e: Date }>('SELECT expires_at AS e FROM eligibility_statement WHERE user_id = $1', [u.id])).rows[0]!.e
-      const twelve = new Date(start)
-      twelve.setUTCFullYear(twelve.getUTCFullYear() + 1)
+      // twelve months end at 00:00 London on the anniversary of the UK signing date (FPO art 48(2)(a)): at `start`, 10 Nov 2026
+      expect(start.toISOString()).toBe('2026-11-10T09:00:00.000Z')
+      const twelve = new Date('2027-11-10T00:00:00.000Z')
       expect(expires.toISOString()).toBe(twelve.toISOString())
       const quote = async (who: Client) => (await inject('POST', `/api/my/deals/${deal}/quote`, who, { commitment_minor: '2000000' })).statusCode
 
-      // the day before: still allowed
-      clock = new Date(twelve.getTime() - 86_400_000)
+      // the last moment of 9 November 2027: still allowed
+      clock = new Date(twelve.getTime() - 1)
       let me = await login(u.email)
       expect((await inject('GET', '/api/eligibility', me)).json().qualified).toBe(true)
       expect(await quote(me)).toBe(200)
@@ -13536,8 +13616,8 @@ describe('the statement after twelve months and its renewal (TC-GATE-03, TC-ELG-
       const raise = { commitment_minor: '2000000', quoted_due_minor: (await inject('POST', `/api/my/deals/${deal}/quote`, me, { commitment_minor: '2000000' })).json().due_minor }
       expect(raise.quoted_due_minor).toMatch(/^\d+$/)
 
-      // the day after: no new promotion, commitment or signing; what they signed and the payment details they were given stay readable
-      clock = new Date(twelve.getTime() + 86_400_000)
+      // from 00:00 on the anniversary: no new promotion, commitment or signing; what they signed and the payment details they were given stay readable
+      clock = twelve
       me = await login(u.email)
       expect((await inject('GET', '/api/eligibility', me)).json().qualified).toBe(false)
       const q = await inject('POST', `/api/my/deals/${deal}/quote`, me, { commitment_minor: '2000000' })
@@ -13558,8 +13638,7 @@ describe('the statement after twelve months and its renewal (TC-GATE-03, TC-ELG-
       expect((await inject('POST', '/api/eligibility/assessment/start', me)).statusCode).not.toBe(200)
       expect(await attempts()).toBe(tests)
       expect(await quote(me)).toBe(200)
-      const next = new Date(clock)
-      next.setUTCFullYear(next.getUTCFullYear() + 1)
+      const next = new Date('2028-11-10T00:00:00.000Z') // renewed on 10 November 2027
       expect(
         (await t.owner.query<{ e: Date }>('SELECT max(expires_at) AS e FROM eligibility_statement WHERE user_id = $1', [u.id])).rows[0]!.e.toISOString(),
       ).toBe(next.toISOString())

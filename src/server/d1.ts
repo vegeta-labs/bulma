@@ -5,7 +5,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { selectAdapters, StorageFull, type Adapters, type RealAdapters } from '../adapters/index.ts'
 import {
-  attemptsUsedUp, coolingOffCounts, coolingOffOver, isQualified, judgeStatement, lockAfterFailure, lockedUntil, markAssessment, nextEligibilityStep, pickQuestions, preparation, statementAnswers, statementClosed, statementExpiry, stepDone, stepOpen, warningVariant,
+  attemptsUsedUp, coolingOffCounts, coolingOffOver, isQualified, judgeStatement, lockAfterFailure, lockedUntil, markAssessment, nextEligibilityStep, pickQuestions, preparation, statementAnswers, statementClosed, statementExpiry, stepDone, stepOpen, ukDate, warningVariant,
   type AttemptFact, type EligibilityFacts,
 } from '../lib/eligibility.ts'
 import { addYears, afterProviderDecision, allowedRequirement, BANK_DETAILS_NEEDED, BANK_PROOF, bankDetailsGiven, entityGaps, entityStatus, kycPassed, sameHolder, type EntityType, type KycFact, type Party } from '../lib/entity.ts'
@@ -1202,7 +1202,7 @@ export function registerD1(app: FastifyInstance, d: D1Deps) {
       // a format error is corrected and nothing is kept. Any other answer is what the person signed (R-ELG-04)
       if (judged.problems.length) return { stored: false as const, problems: judged.problems }
       const t = now()
-      const signedOn = t.toISOString().slice(0, 10) // the server's date: the evidence must not be what the client says
+      const signedOn = ukDate(t) // the server's date in the UK, the day the twelve months count from: the evidence must not be what the client says
       const legal = b.answers.category === 'neither' ? null : textOf(pack, b.answers.category === 'high_net_worth' ? 'statement_high_net_worth' : 'statement_sophisticated')!
       // what was asked is part of what was signed (R-ELG-02)
       const questions = sha(JSON.stringify(statementQuestionKeys(pack).map((k) => textOf(pack, k)!.body)))

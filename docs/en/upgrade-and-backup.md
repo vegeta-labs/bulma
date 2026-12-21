@@ -46,7 +46,7 @@ Before it says so, it reads the dump and the files archive back. Move the settin
 
 ```
 git fetch --tags
-git checkout v0.4.1
+git checkout v0.4.2
 docker compose config -q
 docker compose build
 docker compose up -d

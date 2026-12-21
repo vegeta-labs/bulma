@@ -2,6 +2,34 @@
 
 Only what is built, tested and in the tagged version is listed. Format: [release notes template](release-notes-template.md).
 
+## v0.4.2 (2026-12-21): A statement runs out on the day the law counts, in UK time
+
+An investor's high net worth or sophisticated investor statement now counts up to the end of the day before the same date a year later, in UK time, as articles 48(2)(a) and 50A(1)(a) of the Financial Promotion Order count it. Before, it ran until the signing moment a year later, in UTC, so it kept working for some hours of the anniversary. Signed on 14 September 2026, it now counts up to the end of 13 September 2027. A statement signed on 29 February runs out at the start of 28 February.
+
+- **Statement end.** A statement runs out at 00:00 UK time on the anniversary of the UK date it was signed on. The 12 months an investor waits after a statement that does not qualify end at the same moment.
+- **Signing date.** The date recorded with a signed statement is now the UK date. Before, it was the UTC date, which differs between midnight and 01:00 in summer.
+- **Statements already signed.** On upgrade, the end of each stored statement is brought forward to the new end. No end moves later. The date recorded when it was signed stays as it was.
+- **Reconfirmation clock.** At the exact moment a statement runs out, or is renewed, the reconfirmation deadline's pause now starts or ends at that moment, as the gates count it.
+- **Investor guide.** Says how long a statement counts, with the example above.
+
+### Gates
+- A statement stops letting an investor see new deals, commit or sign at 00:00 UK time on its anniversary, up to a day earlier than before. Nothing else changes in who can see or do what.
+
+### Warnings
+No change.
+
+### Calculations
+No change.
+
+### Other changes
+- Upgrading from 0.4.1 runs one migration (`009`), which moves stored statement ends earlier as above. It changes nothing in the settings or the regime packs.
+- In the static demo pack, the statement end dates move by some hours. The deals, people, amounts and reference numbers are unchanged.
+
+Checked on 2026-12-21, run locally:
+- Unit and real-database tests: 1,554 of 1,554 pass. One test failed once and passed when run again: the test database's clock stepped back by some milliseconds between two writes.
+- Browser tests: 56 of 56 pass. Static demo pack tests: 7 of 7 pass.
+- Deliberate code breakages: full run, 2,922 of 2,922 caught; one of them on a second run, after stray copies of files that are not part of the code were removed from the checkout.
+
 ## v0.4.1 (2026-12-20): Easier to deploy, upgrade and restore, and an admin can see mail that could not be sent
 
 Someone who had never seen the code deployed 0.4.0 from the public documents alone. It worked in the end, but two steps failed as written and some faults stayed out of sight. This version fixes what they ran into. **Coming from 0.4.0 or earlier, do the [two extra steps](upgrade-and-backup.md#from-040-or-earlier) before you change version.**
